@@ -1,0 +1,1 @@
+{"mounts": [{"Type": "bind", "Source": "/capture/install/relay-compose-build/app/data", "Destination": "/data", "RW": true}], "env": [], "ports": {"8443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8443"}]}}

@@ -388,9 +388,9 @@ def _escaped_hits(text, path, lines):
                     cp = int(dent, 10)
                 elif hexform is not None:
                     cp = int(hexform, 16)
-                else:                                           # pragma: no cover -- regex bounds it
+                else:                                           # pragma: no cover -- regex bounds it; reviewed 2026-11
                     cp = None
-            except ValueError:                                  # pragma: no cover -- regex bounds it
+            except ValueError:                                  # pragma: no cover -- regex bounds it; reviewed 2026-11
                 continue
             if cp is None or cp > 0x10FFFF:
                 continue

@@ -4,6 +4,20 @@ from shazzzbot.apphistory import MAX_APPS, AppHistory
 from shazzzbot.host import TOP_N, Snapshot
 
 
+def test_history_keeps_valid_totals_without_inventing_missing_samples_or_instances():
+    history = AppHistory(10)
+    prev = Snapshot(top_cpu=[("plex", 20)], app_instances={"plex": frozenset({("2", "1"), ("3", "1")})})
+    history.add(prev, 60, 10)
+    assert history.multiple("cpu", "plex", 0, 10)
+    sample = Snapshot.unavailable()
+    sample.apps_cpu = {"plex": 0}
+    history.add(sample, 60, 20)
+    history.add(Snapshot.unavailable(), 60, 30)
+    assert history.values("cpu", "plex", 0, 30) == [(10, 20), (20, 0)]
+    assert not history.multiple("cpu", "plex", 0, 30)
+    assert history.values("ram", "plex", 0, 30) == []
+
+
 @pytest.mark.parametrize("interval", [0, -1])
 def test_interval_must_be_positive(interval):
     with pytest.raises(ValueError, match="interval"):

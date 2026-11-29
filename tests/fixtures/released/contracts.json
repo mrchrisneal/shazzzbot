@@ -1,0 +1,313 @@
+{
+  "release": "v1.0.0",
+  "contracts": [
+    {
+      "contract": "config",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/schema.py", "", "schema", "config_format"]
+      ]
+    },
+    {
+      "contract": "bot-state",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/bot.py", "Bot._save_state", "dump", "messages"]
+      ]
+    },
+    {
+      "contract": "rate-budget",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/discordlog.py", "", "constant", "VERSION"],
+        ["shazzzbot/discordlog.py", "Budget.dump", "dump", "events"],
+        ["shazzzbot/discordlog.py", "_budget_v1_to_v2", "field", "format/events"]
+      ]
+    },
+    {
+      "contract": "app-history",
+      "released": 2,
+      "probes": [
+        ["shazzzbot/apphistory.py", "AppHistory.store", "dump", "samples"],
+        ["shazzzbot/previewdata.py", "dump", "dump", "samples"]
+      ]
+    },
+    {
+      "contract": "chart-db",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/charts.py", "History._open", "sqlite", ""]
+      ]
+    },
+    {
+      "contract": "permission-groups",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/perms.py", "", "constant", "FORMAT"],
+        ["shazzzbot/perms.py", "save", "dump", "groups"]
+      ]
+    },
+    {
+      "contract": "display-overrides",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/configstate.py", "save", "dump", "values"]
+      ]
+    },
+    {
+      "contract": "preview-login",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/preview.py", "login", "dump", "user"]
+      ]
+    },
+    {
+      "contract": "preview-capture",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/previewdata.py", "", "constant", "FORMAT"],
+        ["shazzzbot/previewdata.py", "dump", "dump", "host_source"]
+      ]
+    },
+    {
+      "contract": "deployment-state",
+      "released": 1,
+      "probes": [
+        ["tools/setup_layout.py", "state_data", "dump", "method"]
+      ]
+    },
+    {
+      "contract": "installer-identity",
+      "released": 2,
+      "probes": [
+        ["tools/setup_manage.py", "identity", "dump", "host"]
+      ]
+    },
+    {
+      "contract": "backup-root-identity",
+      "released": 1,
+      "probes": [
+        ["tools/setup_manage.py", "manage", "dump", "host"],
+        ["tools/setup_manage.py", "check_saved_owner", "field", "format/host"],
+        ["tools/setup_data.py", "_owner", "field", "format/host"]
+      ]
+    },
+    {
+      "contract": "wizard-answers",
+      "released": 1,
+      "probes": [
+        ["tools/setup_answers.py", "answers", "dump", "app"],
+        ["tools/setup_answers.py", "answers", "dump", ""]
+      ]
+    },
+    {
+      "contract": "install-ledger",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_ledger.py", "", "constant", "FORMAT"],
+        ["tools/setup_ledger.py", "record", "dump", "install_id"],
+        ["tools/setup_ledger.py", "retire_entries", "dump", "install_id"]
+      ]
+    },
+    {
+      "contract": "signed-inventory",
+      "released": "absent",
+      "probes": [
+        ["tools/manifest.py", "", "constant", "FORMAT"],
+        ["tools/manifest.py", "build", "field", "format/project"]
+      ]
+    },
+    {
+      "contract": "release-manifest",
+      "released": 1,
+      "probes": [
+        ["tools/setup_artifacts.py", "release_bytes", "load", "release manifest"],
+        [".github/workflows/release.yml", "release.json", "workflow", "dump"]
+      ]
+    },
+    {
+      "contract": "platform-manifest",
+      "released": 1,
+      "probes": [
+        ["tools/build_helper.py", "bundle", "dump", "platform"],
+        ["tools/setup_artifacts.py", "platform_document", "load", "helper platform manifest"],
+        ["shazzzbot/helper/footprint.py", "bundle", "load", "helper platform manifest"]
+      ]
+    },
+    {
+      "contract": "backup-manifest",
+      "released": 2,
+      "probes": [
+        ["tools/setup_transaction.py", "save", "dump", ""],
+        ["tools/setup_transaction.py", "snapshot", "field", "format/created_ns"]
+      ]
+    },
+    {
+      "contract": "restore-plan",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_transaction.py", "plan_restore", "field", "format/scope"]
+      ]
+    },
+    {
+      "contract": "app-recovery-journal",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/helper/recovery_journal.py", "render", "journal", "format"]
+      ],
+      "description": "Original container removed or replaced by the v1.0.0 installer."
+    },
+    {
+      "contract": "launch-record",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_journal.py", "launch_bytes", "field", "format/txn"]
+      ]
+    },
+    {
+      "contract": "data-pointer",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_data_launch.py", "pointer", "field", "format/install_id"]
+      ]
+    },
+    {
+      "contract": "data-intent",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_data.py", "begin", "field", "format/install_id"]
+      ]
+    },
+    {
+      "contract": "data-progress",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_data.py", "begin", "field", "format/intent"]
+      ]
+    },
+    {
+      "contract": "helper-config",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/helper/config.py", "_parse_config", "field", "format/profile"]
+      ]
+    },
+    {
+      "contract": "helper-identity",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/helper/footprint.py", "initialize", "dump", "install_id"],
+        ["shazzzbot/helper/footprint.py", "identity_payload", "dump", ""]
+      ]
+    },
+    {
+      "contract": "helper-policy",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/helper/installation.py", "policy", "field", "format/artifact"],
+        ["shazzzbot/helper/installation.py", "commit", "field", "format/artifact"],
+        ["shazzzbot/helper/installation.py", "verify_commit", "field", "format/artifact"]
+      ]
+    },
+    {
+      "contract": "generation-handoff",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/helper/generation_handoff.py", "handoff_record", "field", "format/snapshot"]
+      ]
+    },
+    {
+      "contract": "helper-recovery",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_helper_transaction.py", "recovery", "dump", "snapshot"]
+      ],
+      "description": "Prior helper liveness was not recorded; --recover verifies the backup and asks before start."
+    },
+    {
+      "contract": "config-capture",
+      "released": "absent",
+      "probes": [
+        ["tools/setup_helper_only.py", "capture", "dump", ""]
+      ]
+    },
+    {
+      "contract": "helper-trust",
+      "released": 0,
+      "probes": [
+        ["tools/setup_schedule.py", "generation_hook", "field", "TRUST_FORMAT"],
+        ["tools/build_helper.py", "bundle", "default", "trust_format"]
+      ]
+    },
+    {
+      "contract": "flat-helper-trust",
+      "released": 0,
+      "probes": [
+        ["tools/setup_schedule.py", "hook_text", "field", "TRUST_FORMAT/PINS"],
+        ["tools/build_helper.py", "build", "default", "trust_format"],
+        ["shazzzbot/helper/hooktrust.py", "", "constant", "TRUST_FORMAT"]
+      ],
+      "refused": "A flat local bundle cannot update a markerless v1.0.0 helper; setup refuses it before any change."
+    },
+    {
+      "contract": "legacy-helper-trust",
+      "released": 0,
+      "probes": [
+        ["tools/setup_helper_only.py", "installed_trust", "field", "TRUST_FORMAT/VERSION"]
+      ]
+    },
+    {
+      "contract": "helper-protocol",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/helper/constants.py", "", "constant", "PROTOCOL"]
+      ]
+    },
+    {
+      "contract": "relay-protocol",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/relay.py", "", "constant", "PROTOCOL"]
+      ]
+    },
+    {
+      "contract": "data-admission",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/upgradegate.py", "capability", "admission", ""],
+        ["tools/setup_data.sh", "data_prepare_images", "shell", "capability"]
+      ]
+    },
+    {
+      "contract": "schema-view",
+      "released": 1,
+      "probes": [
+        ["shazzzbot/schemaview.py", "document", "field", "format/version"]
+      ]
+    },
+    {
+      "contract": "legacy-stopped-app",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/helper/recovery_journal.py", "render", "journal", "format"]
+      ],
+      "description": "Recovery restores and starts retained containers by their approved IDs."
+    },
+    {
+      "contract": "legacy-stopped-compose-no-image",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/helper/recovery_journal.py", "render", "journal", "format"]
+      ],
+      "description": "When v1.0.0 recorded no image, recovery preserves a verified stopped or absent Compose slot."
+    },
+    {
+      "contract": "legacy-combined-helper",
+      "released": "absent",
+      "probes": [
+        ["shazzzbot/helper/recovery_journal.py", "render", "journal", "format"]
+      ],
+      "description": "A v1.0.0 full-install helper change replays through --recover after its backup is verified."
+    }
+  ]
+}

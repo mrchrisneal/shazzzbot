@@ -1,13 +1,17 @@
 import asyncio
 import base64
+import io
 import json
+import os
 import runpy
 import sys
+import time
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
 
-from shazzzbot import discover
+from shazzzbot import discover, health
 
 TOKEN = "MTAxMjM0NTY3ODkwMTIzNDU2Nzg5.GaBcDe.abcdefghijklmnopqrstuvwxyz0123456789"
 GUILD = "123456789012345678"
@@ -180,7 +184,7 @@ def test_main_reads_sys_argv(session, monkeypatch, capsys):
 def readiness_http(monkeypatch, *, permissions=117760, output=True):
     from types import SimpleNamespace
 
-    from shazzzbot import config, health
+    from shazzzbot import config
     user = "523456789012345678"
     channel = "223456789012345678"
     audit = "323456789012345678"
@@ -207,7 +211,6 @@ def test_readiness_proves_main_loop_guild_and_channel_permissions(monkeypatch):
 
 @pytest.mark.parametrize("problem", ["guild", "channel", "type", "permissions", "schema", "empty", "heartbeat"])
 def test_readiness_fails_closed(monkeypatch, problem):
-    from shazzzbot import health
     cfg, http = readiness_http(monkeypatch)
     key = ("GET", "/channels/223456789012345678")
     if problem == "guild":
@@ -262,3 +265,155 @@ def test_ready_routes_and_relay_health(session, monkeypatch, tmp_path):
     assert ping.call_args.args[1].url == "https://127.0.0.1:8443"
     ping.return_value = (relay.WARNING, 0, "down", None)
     assert discover.main(["ready-relay"]) == 1
+
+
+@pytest.fixture
+def admission(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("HEARTBEAT", str(data / "heartbeat"))
+    return data / "shazzzbot-api" / "admitted"
+
+
+def test_ready_api_uses_only_the_local_marker(admission, monkeypatch, capsys):
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+    monkeypatch.setattr(health, "ok", lambda: pytest.fail("API readiness does not read the heartbeat"))
+    monkeypatch.setattr(discover.aiohttp, "ClientSession", lambda **_: pytest.fail("must not create an HTTP session"))
+    assert discover.main(["ready-api"]) == 1
+    refused = capsys.readouterr()
+    assert refused.out == "" and refused.err == "Unraid API admission is unavailable\n"
+    health.publish_api_admission(time.monotonic() + 45, 10)
+    assert admission.parent.stat().st_mode & 0o777 == 0o700
+    assert admission.stat().st_mode & 0o777 == 0o600
+    assert discover.main(["ready-api"]) == 0
+    assert capsys.readouterr().out == '{"result": "api-ready"}\n'
+
+
+@pytest.mark.parametrize(("deadline", "expiry"), [(120.0, 120.0), (200.0, 160.0)])
+def test_api_admission_expires_at_the_earlier_deadline(admission, monkeypatch, deadline, expiry):
+    now = 100.0
+    monkeypatch.setattr(health, "time", SimpleNamespace(monotonic=lambda: now))
+    health.publish_api_admission(deadline, 10)
+    assert float(admission.read_bytes().split()[2]) == expiry
+    now = expiry - 1
+    assert health.api_admitted()
+    now = expiry
+    assert not health.api_admitted()
+    health.publish_api_admission(deadline=expiry, every=10)
+    assert not admission.exists()
+
+
+def test_api_admission_allows_pid_one_and_rejects_reuse(admission, monkeypatch):
+    start = b"10"
+    pid = 1
+    monkeypatch.setattr(health, "os", SimpleNamespace(
+        getpid=lambda: pid, getuid=os.getuid, path=os.path, environ=os.environ,
+    ))
+
+    def process_start(requested):
+        assert requested == pid
+        return start
+
+    monkeypatch.setattr(health, "_process_start", process_start)
+    health.publish_api_admission(time.monotonic() + 60, 10)
+    assert admission.read_bytes().startswith(b"1 10 ")
+    assert health.api_admitted()
+    start = b"11"
+    assert not health.api_admitted()
+
+
+def test_persisted_admission_marker_cannot_survive_a_host_reboot(admission, monkeypatch):
+    boot = b"00000000-0000-0000-0000-000000000001"
+
+    def boot_id(path, mode):
+        assert path == "/proc/sys/kernel/random/boot_id" and mode == "rb"
+        return io.BytesIO(boot + b"\n")
+
+    monkeypatch.setattr(health, "open", boot_id, raising=False)
+    health.publish_api_admission(time.monotonic() + 45, 10)
+    assert admission.exists() and health.api_admitted()
+    boot = b"00000000-0000-0000-0000-000000000002"
+    assert not health.api_admitted()
+
+
+def test_failed_admission_marker_write_clears_an_older_result(admission, monkeypatch):
+    deadline = time.monotonic() + 45
+    health.publish_api_admission(deadline, 10)
+    assert health.api_admitted()
+
+    def no_space(*args):
+        raise OSError("fixture-write-failure")
+
+    monkeypatch.setattr(health.stateio, "write", no_space)
+    health.publish_api_admission(deadline, 10)
+    assert not admission.exists()
+
+
+@pytest.mark.parametrize("fault", ["empty", "large", "infinite", "newline", "loose mode", "loose directory",
+                                  "symlink", "hardlink", "fifo", "replaced"])
+def test_invalid_or_replaced_admission_marker_is_refused(admission, monkeypatch, fault):
+    health.publish_api_admission(time.monotonic() + 45, 10)
+    original = admission.read_bytes()
+    if fault in {"empty", "large", "infinite", "newline"}:
+        values = {"empty": b"", "large": original * health.API_LIMIT,
+                  "infinite": original.rsplit(b" ", 1)[0] + b" inf", "newline": original + b"\n"}
+        admission.write_bytes(values[fault])
+    if fault == "loose mode":
+        admission.chmod(0o644)
+    if fault == "loose directory":
+        admission.parent.chmod(0o755)
+    if fault in {"symlink", "hardlink", "replaced"}:
+        copy = admission.with_name("copy")
+        copy.touch(mode=0o600)
+        copy.write_bytes(original)
+        if fault == "symlink":
+            admission.unlink()
+            admission.symlink_to(copy)
+        if fault == "hardlink":
+            admission.unlink()
+            os.link(copy, admission)
+        if fault == "replaced":
+            read = health.stateio.read
+
+            def replace_while_reading(*args):
+                result = read(*args)
+                copy.replace(admission)
+                return result
+
+            monkeypatch.setattr(health.stateio, "read", replace_while_reading)
+    if fault == "fifo":
+        admission.unlink()
+        os.mkfifo(admission, 0o600)
+    assert not health.api_admitted()
+
+
+def test_trial_readiness_dispatch_uses_the_trial_heartbeat(session, monkeypatch, tmp_path, capsys):
+    from unittest.mock import AsyncMock
+
+    from shazzzbot import relay, upgradegate
+
+    trial_bot = AsyncMock(return_value=[{"result": "trial-ready"}])
+    monkeypatch.setattr(discover, "ready", trial_bot)
+    assert discover.main(["ready-trial", "cfg"]) == 0
+    assert trial_bot.await_args.args[1:] == ("cfg",)
+    assert trial_bot.await_args.kwargs == {"trial": True}
+    assert capsys.readouterr().out == '{"result": "trial-ready"}\n'
+
+    monkeypatch.delenv(upgradegate.ENV, raising=False)
+    monkeypatch.setenv("RELAY_DIR", str(tmp_path))
+    monkeypatch.setenv("HEARTBEAT", str(tmp_path / "heartbeat"))
+    (tmp_path / "api.key").write_text("k" * 32)
+    monkeypatch.setattr(relay, "fingerprint", lambda _: "a" * 64)
+    ping = AsyncMock(return_value=(relay.FINE, 1, "", "0.1.0"))
+    monkeypatch.setattr(relay, "ping", ping)
+    assert discover.main(["ready-relay-trial"]) == 1
+    assert capsys.readouterr().err == "discover failed: relay loop is not healthy\n"
+    monkeypatch.setenv(upgradegate.ENV, "data.20261126-000000.0123456789ab")
+    health.beat(5)
+    assert discover.main(["ready-relay-trial"]) == 1
+    assert capsys.readouterr().err == "discover failed: relay loop is not healthy\n"
+    ping.assert_not_awaited()
+    health.beat(5, trial=True)
+    assert discover.main(["ready-relay-trial"]) == 0
+    assert capsys.readouterr().out == '{"result": "trial-ready"}\n'
+    ping.assert_awaited_once()

@@ -22,10 +22,11 @@ class Audit:
         self.latest: tuple[str, str] | None = None
         self.notice_window = -1
 
-    def add(self, text: str) -> None:
+    def add(self, text: str, echo: bool = True) -> None:
         text = text.replace(self.secret, "[redacted]")
         line = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + text.replace("\n", " ")[:1024])
-        print(line, flush=True)
+        if echo:
+            print(line, flush=True)
         data = (line + "\n").encode()
         self.lines.append(data)
         self.size += len(data)
@@ -38,37 +39,37 @@ class Audit:
         except ValueError:
             line = ("invalid update version " + version).replace(self.secret, "[redacted]")
             print(line, file=sys.stderr, flush=True)
-            self.add(line)
+            self.add(line, echo=False)
             self.latest = None
             return
         with footprint.open_home(self.cfg) as home:
-            bundle = footprint.bundle(home)
+            bundle = footprint.selected_bundle(home, self.cfg)
             runtime_old = target > version_number(VERSION)
             bundle_old = target > version_number(bundle["version"])
-            hook = footprint.identity(home)["hook"]
+            hook = footprint.identity(home)["hook"] if "_generation" not in self.cfg else None
         self.latest = (version, digest) if runtime_old or bundle_old else None
         window = int(time.monotonic() // (60 * self.cfg["flush_minutes"]))
         if self.latest and window != self.notice_window:
             self.notice_window = window
-            config_path = shlex.quote(self.cfg["_config"])
             instructions = []
             if bundle_old:
                 instructions.append("full helper bundle update required")
-            instructions.append("run the installer on this host with --upgrade --helper")
-            if runtime_old and digest and self.cfg["update_version"] \
+            instructions.append("run the verified release installer on this host with --upgrade --helper")
+            if hook is not None and runtime_old and digest and self.cfg["update_version"] \
                     and version.removeprefix("v") == self.cfg["update_version"] \
                     and digest == self.cfg["update_sha256"] \
                     and digest != own:
                 command = f"bash {shlex.quote(hook)} --update {digest}"
                 instructions.append(f"runtime only; run: {command}")
-            elif runtime_old:
+            elif hook is not None and runtime_old:
+                config_path = shlex.quote(self.cfg["_config"])
                 instructions.append("runtime only; pin update_version and update_sha256 in "
                                     f"{config_path} before updating")
             instruction = "; ".join(instructions)
             line = (f"update available runtime {VERSION}, bundle {bundle['version']} -> {version}; "
                     f"{instruction}").replace(self.secret, "[redacted]")
             print(line, file=sys.stderr, flush=True)
-            self.add(line)
+            self.add(line, echo=False)
 
     def flush(self) -> None:
         if not self.lines:

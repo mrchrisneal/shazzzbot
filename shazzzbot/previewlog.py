@@ -3,25 +3,34 @@ import logging
 import os
 import re
 from collections import deque
+from collections.abc import Sequence
 from typing import Any
+
+from . import logscrub
 
 SIZE = 2000
 REDACTED = "[redacted]"
-_ENV = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|FINGERPRINT", re.IGNORECASE)
-_AUTH = re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)(?:(?:basic|bearer|token)\s+)?[^\s\"',}]+")
-_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
-_QUERY = re.compile(r"(?i)([?&][^=&\s#]*(?:key|token|pass|secret|auth|sig)[^=&\s#]*=)[^&\s#\"']+")
+_ENV = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|FINGERPRINT|^(?:SHAZZZBOT_)?RELAY(?:_[0-9]+)?$", re.IGNORECASE)
 _SKIP = "preview login, shown once"
 
 
 def secrets_of(cfg: Any) -> set[str]:
     """Every secret value the bot holds: config secrets, relay keys, and secret-named environment variables."""
-    found = {getattr(cfg, "token", ""), getattr(cfg, "jellyfin_key", ""),
+    found = {getattr(cfg, "token", ""), getattr(cfg, "jellyfin_key", ""), getattr(cfg, "speedtest_key", ""),
+             getattr(cfg, "speedtest_run_key", ""),
              *(r.key for r in getattr(cfg, "relays", ()))}
     if getattr(cfg, "preview", None) is not None:
         found.add(cfg.preview.password_hash)
     found |= {v for k, v in os.environ.items() if _ENV.search(k)}
-    return {s for s in found if isinstance(s, str) and len(s) >= 6}
+    forge_tokens = {os.environ.get(forge.token_env, "").strip() for forge in getattr(cfg, "forges", ())}
+    forge_tokens |= {os.environ.get(s.token_env, "").strip() for s in getattr(cfg, "services", ()) if s.token_env}
+    return {s for s in found if isinstance(s, str) and len(s) >= 6} | (forge_tokens - {""})
+
+
+def redact(text: str, secrets: Sequence[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, REDACTED)
+    return logscrub.credentials(text)
 
 
 class Buffer(logging.Handler):
@@ -32,11 +41,7 @@ class Buffer(logging.Handler):
         self.seq = 0
 
     def scrub(self, text: str) -> str:
-        for s in self.secrets:
-            text = text.replace(s, REDACTED)
-        text = _AUTH.sub(r"\g<1>" + REDACTED, text)
-        text = _USERINFO.sub(r"\g<1>" + REDACTED + "@", text)
-        return _QUERY.sub(r"\g<1>" + REDACTED, text)
+        return redact(text, self.secrets)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:

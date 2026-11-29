@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import io
 import json
 import logging
@@ -12,16 +13,18 @@ from itertools import islice
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .. import smartini
 from ..files import SourceError, trusted_open
 from . import task_durations as tasktimes
 from .task_kinds import script_kind
-from .task_parsing import _SCRIPT, parse_cron, smart_warnings
+from .task_parsing import _SCRIPT, parse_cron
 
 LOG_LIMIT = 1024 * 1024
+SMART_LIMIT = 64 * 1024
 TOTAL_LIMIT = 8 * LOG_LIMIT
 FILE_LIMIT = 1024
 SOURCES = ("cron.d", "cron.hourly", "cron.daily", "cron.weekly", "cron.monthly", "crontabs", "user.scripts",
-           "user.scripts.state", "unraidcheck", "appdata.backup", "parity", "localtime", "emhttp")
+           "user.scripts.state", "unraidcheck", "appdata.backup", "parity", "localtime", "emhttp", "integrity", "proc")
 CRON_SOURCES = frozenset(SOURCES[:6])
 log = logging.getLogger(__name__)
 
@@ -31,8 +34,8 @@ class CollectionLimit(ValueError):
 
 
 class Collector:
-    def __init__(self, paths: Mapping[str, Path], strict: bool = False):
-        self.paths, self.strict = paths, strict
+    def __init__(self, paths: Mapping[str, Path], strict: bool = False, smart: bool = True):
+        self.paths, self.strict, self.smart = paths, strict, smart
         self.used = 0
         self.failed: set[str] = set()
 
@@ -54,7 +57,8 @@ class Collector:
             if parts[0] in self.failed:
                 raise SourceError("source already rejected")
             links = parts[0] in CRON_SOURCES or parts[0] == "localtime" and follow
-            with trusted_open(self.paths[parts[0]], parts[1:], directory=directory, follow=links) as fd:
+            with trusted_open(self.paths[parts[0]], parts[1:], directory=directory, follow=links,
+                              sticky_root=parts[0] == "integrity") as fd:
                 yield fd
         else:
             flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0) \
@@ -80,17 +84,20 @@ class Collector:
             self._skip(parts, error)
             return []
 
-    def _data(self, *parts: str, follow: bool = False) -> tuple[bytes, float]:
+    def _data(self, *parts: str, follow: bool = False, limit: int | None = None,
+              budget: bool = True) -> tuple[bytes, float]:
+        limit = LOG_LIMIT if limit is None else limit
         try:
             with self._open(parts, follow=follow) as fd, os.fdopen(os.dup(fd), "rb") as stream:
                 info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size > LOG_LIMIT:
+                if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
                     raise ValueError("invalid task source file")
-                data = stream.read(LOG_LIMIT + 1)
-                self.used += len(data)
+                data = stream.read(limit + 1)
+                if budget:
+                    self.used += len(data)
                 if self.used > TOTAL_LIMIT:
                     raise CollectionLimit("task source size limit exceeded")
-                if len(data) > LOG_LIMIT:
+                if len(data) > limit:
                     raise ValueError("task source file size limit exceeded")
                 return data, info.st_mtime
         except FileNotFoundError:
@@ -100,6 +107,21 @@ class Collector:
         except (OSError, ValueError) as error:
             self._skip(parts, error)
             return b"", 0.0
+
+    def smart_flags(self) -> dict[str, list[str]] | None:
+        """The optional SMART flags, on their own read budget so a failure never costs the rest of Tasks."""
+        parts = ("emhttp", "monitor.ini")
+        try:
+            raw = self._data(*parts, limit=SMART_LIMIT, budget=False)[0]
+        except CollectionLimit:
+            return None
+        if not raw:
+            return None
+        try:
+            return smartini.flags(raw.decode("utf-8"))
+        except (UnicodeError, configparser.Error) as error:
+            self._skip(parts, error)
+            return None
 
     def _read(self, *parts: str) -> str:
         try:
@@ -178,6 +200,8 @@ class Collector:
         return out
 
     def collect(self) -> dict:
+        from .integrity import collect
+
         jobs, runparts = [], {}
         for sub in ("cron.d", "crontabs"):
             for name in self._names(sub):
@@ -197,8 +221,11 @@ class Collector:
         if (started := self._mtimes("appdata.backup").get("running")) is not None:
             running["Appdata.Backup"] = started
             kinds["Appdata.Backup"] = "appdata_backup_plugin"
+        flagged = self.smart_flags()
         return {"generated": time.time(), "jobs": jobs,
-                "smart": smart_warnings(self._read("emhttp", "monitor.ini")),
+                "smart": smartini.warnings(flagged or {}),
+                **({"smart_flags": flagged} if flagged is not None and self.smart else {}),
                 "os_update": check.get("version", "") if check.get("isNewer") is True else "",
                 "running": running, "kinds": kinds,
-                "finished": self._mtimes("user.scripts.state", "finished"), "durations": self.completed()}
+                "finished": self._mtimes("user.scripts.state", "finished"), "durations": self.completed(),
+                "integrity": collect(self)}

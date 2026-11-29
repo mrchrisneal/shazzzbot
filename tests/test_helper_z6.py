@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import io
 import runpy
 import signal
@@ -14,7 +13,6 @@ import pytest
 from shazzzbot.helper import config, constants, footprint, security, updates
 from shazzzbot.helper import files as storage
 from shazzzbot.helper.platforms import unraid
-from tests.test_helper_support import update_fixture
 
 RELEASE = updates.release
 
@@ -33,7 +31,7 @@ def test_installer_and_helper_use_the_same_drain_timeout_ceiling(setup):
                           ('{"format":1,"action_timeout":' + str(constants.MAX_ACTION_TIMEOUT + 1) + '}').encode())
     assert setup_helper.action_limit() == constants.MAX_ACTION_TIMEOUT
     with pytest.raises(ValueError, match="action_timeout must be at most"):
-        config.load_config(path, unraid.Unraid())
+        config.load_config(path, unraid.Unraid(), checking=True)
 
 
 @pytest.mark.parametrize("kind", ["ok", "failed", "large", "timeout", "cancel", "error"])
@@ -105,7 +103,7 @@ def test_release_worker_executes_only_a_pinned_archive_descriptor(helper, monkey
             assert asyncio.run(RELEASE(helper.cfg)) == "0.2.0"
             execute.assert_awaited_once()
         else:
-            with pytest.raises(ValueError, match="pinned hash"):
+            with pytest.raises(ValueError, match="pinned by flash"):
                 asyncio.run(RELEASE(helper.cfg))
             execute.assert_not_awaited()
     finally:
@@ -201,47 +199,23 @@ def test_direct_network_and_privileged_binaries_cannot_be_config_scripts(binary)
     assert not security.banned("docker")
 
 
-def test_update_persistence_failure_stops_new_daemon_before_restoring_old(helper, monkeypatch, capsys):
-    _data, digest, _ = update_fixture(helper, monkeypatch)
-    original = helper.path.read_bytes()
-    calls = []
-    monkeypatch.setattr(updates.installation, "commit", Mock(side_effect=OSError("flash full")))
+@pytest.mark.parametrize("outcome", ["stopped", "gone", "timeout"])
+def test_candidate_stop_uses_only_its_pidfd_and_a_bounded_exit_wait(monkeypatch, outcome):
+    sent = []
 
-    def restore(cfg, path, pinned, data, pidfd, result, timeout):
-        assert data == original and path.read_bytes() != original
-        calls.append((pidfd, result, timeout))
-        storage.write_private(pinned, data, 0o700)
-    monkeypatch.setattr(updates, "restore_running", restore)
-    with pytest.raises(OSError, match="flash full"):
-        updates.update(helper.cfg, helper.path, digest)
-    assert helper.path.read_bytes() == original and len(calls) == 1
-    assert "update persistence failed; previous helper restarted" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("case", ["ok", "drain", "start"])
-def test_old_daemon_recovery_uses_verified_clean_exec_and_bounded_drain(helper, monkeypatch, case):
-    original = helper.path.read_bytes()
-    result = Path(helper.cfg["socket"]).parent / "update.result"
-    storage.write_private(result, b"stale")
-    events = []
-    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: events.append((fd, sig)))
-    poll = Mock(return_value=[] if case == "drain" else [(9, 1)])
-    monkeypatch.setattr(updates.select, "poll", lambda: SimpleNamespace(register=Mock(), poll=poll))
-    child = SimpleNamespace(terminate=Mock())
-    monkeypatch.setattr(updates.subprocess, "Popen", Mock(return_value=child))
-    failure = ValueError("start failed") if case == "start" else None
-    monkeypatch.setattr(updates, "wait_update", Mock(side_effect=failure))
-    if case == "ok":
-        updates.restore_running(helper.cfg, helper.path, helper.path, original, 9, result, 300)
+    def signal_candidate(fd, sig):
+        sent.append((fd, sig))
+        if outcome == "gone":
+            raise ProcessLookupError
+    monkeypatch.setattr(signal, "pidfd_send_signal", signal_candidate)
+    poll = Mock(return_value=[] if outcome == "timeout" else [(9, 1)])
+    registered = Mock()
+    monkeypatch.setattr(updates.select, "poll", lambda: SimpleNamespace(register=registered, poll=poll))
+    if outcome == "timeout":
+        with pytest.raises(ValueError, match="manual recovery"):
+            updates._stop(9, 330)
     else:
-        with pytest.raises(ValueError, match="manual recovery" if case == "drain" else "start failed"):
-            updates.restore_running(helper.cfg, helper.path, helper.path, original, 9, result, 300)
-    assert events == [(9, signal.SIGTERM)] and poll.call_args.args == (330000,)
-    if case != "drain":
-        args = updates.subprocess.Popen.call_args
-        assert args.args[0][1:3] == ["-I", "-B"]
-        assert args.kwargs["env"]["HOME"] == str(footprint.ensure_workdir())
-        assert args.kwargs["env"]["TMPDIR"].endswith("shazzzbot-helper")
-        assert args.kwargs["close_fds"] and args.kwargs["start_new_session"]
-        updates.wait_update.assert_called_once_with(helper.cfg, result, hashlib.sha256(original).hexdigest())
-        assert child.terminate.call_count == (case == "start")
+        updates._stop(9, 330)
+    assert sent == [(9, signal.SIGTERM)]
+    registered.assert_called_once_with(9, updates.select.POLLIN)
+    poll.assert_called_once_with(330000)

@@ -25,7 +25,8 @@ def test_every_reference_resolves_and_editor_permissions_are_unchanged():
                                          "services", "render"}
     assert set(schemaview.tables()) == {"system", "thresholds", "tasks", "render"}
     assert schemaview.leaves() == {"services": ("columns",)}
-    assert schemaview.sensitive() == {"password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "RELAY_KEY"}
+    assert schemaview.sensitive() == {"password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "SPEEDTEST_KEY",
+                                     "SPEEDTEST_RUN_KEY", "UNRAID_API_KEY", "RELAY"}
     value = schemaview.document()
     for section in value["sections"].values():
         for spec in section.values():

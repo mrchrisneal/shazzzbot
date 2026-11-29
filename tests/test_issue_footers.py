@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
-from shazzzbot import jobs, panel, services, sysimage, view
+from shazzzbot import events, jobs, panel, services, sysimage, view
 from shazzzbot.docker import Container
 from shazzzbot.host import Snapshot
 from shazzzbot.unraid import build
@@ -49,9 +49,11 @@ def test_all_builder_status_rows_have_reasons():
                services.section([], []), jobs.tasks_section({"generated": 1e20}, None, UTC, [], {}),
                sysimage.section("System", "", "3:57 PM", [sysimage.Row("CPU", "1%")], None)]
     apps = panel.apps_section(Snapshot())
-    for section in sections() + healthy + [apps]:
+    feed = events.Feed(10)
+    feed.add(1, panel.CRITICAL, "Past notification")
+    for section in sections() + healthy + [apps, feed.section(UTC)]:
         flagged = any(lv > panel.FINE for part in section.parts for lv, _ in part.rows)
-        assert not flagged or section.issues or section.key == "apps"
+        assert not flagged or section.issues or section.key in {"apps", "events"}
     assert all(not s.issues for s in healthy + [apps])
     assert (1, "cache SMART warning") in sections()[0].issues
     assert (2, "disk3 12 read/write errors") in sections()[0].issues

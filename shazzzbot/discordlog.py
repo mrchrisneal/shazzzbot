@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import aiohttp
 import discord
 
+from . import rateevents
 from .config import IMAGE_FLOOR, MAX_IMAGE_SPACING
 from .discordauth import Guard
 from .discordauth import Ticket as AuthTicket
@@ -30,7 +31,7 @@ MAX_RECORDS = 256
 MAX_EVENTS = 256
 DAY = 86400.0
 PROBE_EVERY = 3600.0
-VERSION = 1
+VERSION = 2
 PERSIST_EVERY = 60.0
 AUTH: contextvars.ContextVar[AuthTicket | None] = contextvars.ContextVar("discord_auth", default=None)
 
@@ -135,8 +136,13 @@ PERMIT: contextvars.ContextVar[Ticket | None] = contextvars.ContextVar("discord_
 MEDIA: contextvars.ContextVar[bool] = contextvars.ContextVar("discord_media_request", default=False)
 
 
+def _budget_v1_to_v2(value: dict[str, Any]) -> dict[str, Any]:
+    return {**value, "format": 2, "events": [], "events_unavailable": False}
+
+
 class Budget:
     def __init__(self) -> None:
+        self.events = rateevents.History()
         self.auth = Guard()
         self.routes: dict[str, str] = {}
         self.buckets: dict[str, Bucket] = {}
@@ -147,7 +153,9 @@ class Budget:
         self.summary_at = -math.inf
 
     def clone(self) -> Budget:
-        return copy.deepcopy(self)
+        cloned = copy.deepcopy(self)
+        cloned.events.transport = None
+        return cloned
 
     def media_spacing(self, cap: float) -> float:
         spacing = float(IMAGE_FLOOR)
@@ -156,6 +164,19 @@ class Budget:
             if state.kind == "media" and state.target is not None:
                 spacing = max(spacing, min(cap, 1 / state.target if state.target else cap))
         return spacing
+
+    def interval(self, route: str, media: bool) -> float | None:
+        prefix = route + ("|media" if media else "|text")
+        targets = [state.target for key, state in self.evidence.items()
+                   if key in {prefix, *(prefix + "|" + scope for scope in ("user", "shared", "global"))}
+                   and state.target is not None
+                   and math.isfinite(state.target) and state.target > 0]
+        return max((1 / target for target in targets), default=None)
+
+    def observed_spacing(self, base: float) -> float:
+        return max([base, *(min(MAX_IMAGE_SPACING, 1 / state.target) for state in self.evidence.values()
+                            if state.kind == "media" and state.target is not None
+                            and math.isfinite(state.target) and state.target > 0)])
 
     def _state(self, route: str, media: bool, scope: str = "") -> Evidence:
         key = route + ("|media" if media else "|text") + ("|" + scope if scope else "")
@@ -268,6 +289,8 @@ class Budget:
             event = self._backoff(measured, now, delay)
             measured.failures[-1] = state.failures[-1] = event
             state.before, state.sample_window = measured.before, measured.sample_window
+        if body:
+            self.events.refine(delay, self.interval(route, media))
 
     def observe(self, response: Any, method: str, path: str, media: bool = False) -> bool:
         if getattr(response, "_shazzzbot_budget_seen", None) is self:
@@ -315,6 +338,7 @@ class Budget:
                 body_delay = 0.0
             delay = max(header_delay, body_delay)
             measured = self._state(route, media, state.scope) if state.scope != "unknown" else state
+            interval_before = self.interval(route, media)
             measured.prior_target = measured.target
             if measured is not state:
                 measured.sends = deque(state.sends, maxlen=MAX_EVENTS)
@@ -332,6 +356,15 @@ class Budget:
             for record in records:
                 record.failures.append(event)
             state.before, state.sample_window = measured.before, measured.sample_window
+            def parsed(value: Any) -> float | None:
+                try:
+                    return number(value, DAY)
+                except (ValueError, TypeError):
+                    return None
+            self.events.add(now, method, path, media, scope, headers.get("X-RateLimit-Bucket"),
+                            parsed(headers.get("Retry-After")),
+                            parsed(getattr(response, "_shazzzbot_body_retry", None)),
+                            interval_before, self.interval(route, media))
             other = self.evidence.get(route + ("|text" if media else "|media"))
             bucket = self.buckets.get(self.routes.get(route, ""))
             if media and other and bucket and bucket.remaining > bucket.buffer:
@@ -371,11 +404,13 @@ class Budget:
             self.summary_at = now
 
     def dump(self) -> dict[str, Any] | None:
-        if not self.evidence:
+        if not self.evidence and not self.events.items and not self.events.unavailable:
             return None
         for state in self.evidence.values():
             state.evolve(time.time())
-        return formats.dump({"routes": self.routes, "buckets": {key: vars(b) for key, b in self.buckets.items()},
+        return formats.dump({"events": self.events.dump(),
+                **({"events_unavailable": True} if self.events.unavailable else {}), "routes": self.routes,
+                "buckets": {key: vars(b) for key, b in self.buckets.items()},
                 "saved_at": time.time(),
                 "evidence": {key: {**vars(state), "sends": list(state.sends), "failures": list(state.failures)}
                              for key, state in self.evidence.items()},
@@ -386,8 +421,11 @@ class Budget:
     def restore(self, value: Any) -> None:
         if value is None:
             return
+        transport = self.events.transport
         try:
-            value = formats.load(value, "Discord rate budget", VERSION)
+            value = formats.load(value, "Discord rate budget", VERSION, {1: _budget_v1_to_v2})
+            if "events" not in value:
+                raise ValueError("missing event history")
             restored = Budget()
             uncertain = time.time() > number(value.get("saved_at", 0))
             for name in ("routes", "buckets", "evidence"):
@@ -461,6 +499,17 @@ class Budget:
                 restored.global_until = max(restored.global_until, time.time() + 1)
             restored.last_media = (min(time.time(), number(value["last_media"]))
                                    if value["last_media"] is not None else -math.inf)
+            try:
+                restored.events.restore(value["events"])
+                if "events_unavailable" in value and type(value["events_unavailable"]) is not bool:
+                    raise ValueError("invalid history status")
+                restored.events.unavailable = value.get("events_unavailable", False)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                restored.events = rateevents.History()
+                restored.events.unavailable = True
+                log.warning("Discord rate-limit history is invalid; history unavailable")
+            restored.events.transport = transport
+            self.events = restored.events
             self.routes, self.buckets, self.evidence = restored.routes, restored.buckets, restored.evidence
             self.global_sends, self.global_until = restored.global_sends, restored.global_until
             self.last_media = restored.last_media
@@ -469,6 +518,7 @@ class Budget:
         except (ValueError, TypeError, KeyError, AttributeError):
             log.warning("Discord rate budget state is invalid; starting fresh")
             Budget.__init__(self)
+            self.events.transport = transport
 
 
 class _Requests(Protocol):
@@ -515,6 +565,9 @@ def install(http: discord.http.HTTPClient, on_change: Callable[[], None] | None 
                 log.warning("could not persist the Discord rate budget")
 
     async def start(_session: aiohttp.ClientSession, _context: Any, params: aiohttp.TraceRequestStartParams) -> None:
+        local = rateevents.current().request
+        if local is not None and local.history is not budget.events:
+            return
         route = route_key(params.method, params.url.path)
         ticket = PERMIT.get()
         if ticket and ticket.budget is budget and ticket.route == route and not ticket.used:
@@ -525,6 +578,9 @@ def install(http: discord.http.HTTPClient, on_change: Callable[[], None] | None 
             budget.auth.check(auth)
 
     async def end(session: aiohttp.ClientSession, context: Any, params: aiohttp.TraceRequestEndParams) -> None:
+        local = rateevents.current().request
+        if local is not None and local.history is not budget.events:
+            return
         fresh = await _response(session, context, params, budget=budget)
         persist(force=fresh and params.response.status == 429)
 
@@ -555,10 +611,10 @@ def install(http: discord.http.HTTPClient, on_change: Callable[[], None] | None 
                         "Rate budgets remain conservative.")
             tracing_unavailable = True
 
-    async def request(route: discord.http.Route, *args: Any, **kwargs: Any) -> Any:
+    async def native_request(route: discord.http.Route, *args: Any, **kwargs: Any) -> Any:
         path = clean_path(route.url)
         token_route = "/interactions/" in path or re.search(r"/webhooks/\d+/[^/]+", path) is not None
-        ticket = None if token_route else budget.auth.begin(path)
+        ticket = None if token_route else budget.auth.begin(path, route=route_key(route.method, path))
         auth_token = AUTH.set(ticket)
         attach_trace()
         token = MEDIA.set(bool(kwargs.get("files")))
@@ -578,8 +634,74 @@ def install(http: discord.http.HTTPClient, on_change: Callable[[], None] | None 
             attach_trace(completed=status is not None)
             MEDIA.reset(token)
             AUTH.reset(auth_token)
-            if ticket is not None and budget.auth.finish(ticket, status) and on_auth:
+            if ticket is not None and budget.auth.finish(ticket, status) and on_auth \
+                    and (status == 401 or ticket.channel is not None):
                 await on_auth(None if status == 401 else ticket.channel)
 
+    async def observed(call: Callable[[], Awaitable[Any]], route: discord.http.Route) -> Any:
+        with rateevents.request(budget.events, route.method, route.url) as local:
+            try:
+                result = await call()
+            except asyncio.CancelledError:
+                local.finish("cancelled")
+                raise
+            except TimeoutError:
+                local.finish("timeout")
+                raise
+            except discord.HTTPException as error:
+                if error.status == 429 and budget.observe(error.response, route.method, route.url, MEDIA.get()):
+                    persist(force=True)
+                local.finish("http-failure")
+                raise
+            except Exception:
+                local.finish("unknown")
+                raise
+            else:
+                local.finish("success")
+                return result
+            finally:
+                if local.events:
+                    persist()
+
+    async def request(route: discord.http.Route, *args: Any, **kwargs: Any) -> Any:
+        return await observed(lambda: native_request(route, *args, **kwargs), route)
+
+    async def adapter(call: Callable[[], Awaitable[Any]], route: discord.http.Route,
+                      session: aiohttp.ClientSession, media: bool) -> Any:
+        if session is not getattr(http, "_HTTPClient__session", None):
+            return await call()
+        attach_trace()
+        token = MEDIA.set(media)
+        auth_token = AUTH.set(None)
+        try:
+            return await observed(call, route)
+        finally:
+            AUTH.reset(auth_token)
+            MEDIA.reset(token)
+
+    budget.events.transport = adapter
+    _install_adapter()
     cast(_Requests, http).request = request
     return budget
+
+
+def _install_adapter() -> None:
+    from functools import wraps
+
+    from discord.webhook.async_ import AsyncWebhookAdapter
+
+    original = AsyncWebhookAdapter.request
+    if getattr(original, "_shazzzbot_events", False) is True:
+        return
+
+    @wraps(original)
+    async def request(self: Any, route: discord.http.Route, session: aiohttp.ClientSession,
+                      *args: Any, **kwargs: Any) -> Any:
+        history = rateevents.current().history
+        call = lambda: original(self, route, session, *args, **kwargs)
+        if history is None or history.transport is None:
+            return await call()
+        return await history.transport(call, route, session, bool(kwargs.get("files")))
+
+    request.__dict__["_shazzzbot_events"] = True
+    cast(_Requests, AsyncWebhookAdapter).request = request

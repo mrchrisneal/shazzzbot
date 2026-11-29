@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_setup_sh import bot, calls, env, runtime_app
+from tests.setup_shkit import bot, calls, env, run, runtime_app
 
 __all__ = ["env"]
 
@@ -64,9 +64,31 @@ def test_selected_docker_socket_is_the_compose_proxy_bind_source():
     assert 'docker info --format \'{{.ID}}\'' in source and 'http://docker-proxy:2375/info' in source
 
 
-def test_missing_public_release_suggests_a_source_build(env):
+def test_a_missing_release_of_this_setup_stops_before_any_install_change(env):
     curl = Path(env["STUB_ROOT"]) / "bin/curl"
-    curl.write_text(curl.read_text().replace('*api.test*)', '*api.test*) exit 22;'))
+    curl.write_text(curl.read_text().replace('*code.test*)', '*v1.2.3/release.json*) exit 22 ;;\n  *code.test*)', 1))
     result = bot(env, "compose-image", "--unattended", stdin="")
-    assert result.returncode != 0 and "no public release" in result.stderr and "compose-build" in result.stderr
+    assert result.returncode != 0 and "release v1.2.3 (this setup.sh)" in result.stdout + result.stderr
+    assert "cannot download the release digest manifest" in result.stderr
+    assert " up " not in calls(env) and not Path(env["SHAZZZBOT_APP_DIR"]).exists()
+
+
+
+def test_a_helper_that_fails_verification_stops_before_any_install_change(env):
+    bundle = Path(env["STUB_ROOT"]) / "bundle"
+    setup = bundle / "setup.sh"
+    old = 'HELPER_DIR="$(fs resolve-helper "$HELPER_DIR")" || die'
+    assert setup.read_text().count(old) == 1
+    setup.write_text(setup.read_text().replace(old, 'HELPER_DIR="$HELPER_DIR" || die'))
+    with (bundle / "tools/setup_helper_only.sh").open("a") as host:
+        host.write("helper_preflight() { HELPER_PREFLIGHT_DONE=1; }\nhelper_flash_policy() { :; }\n"
+                   "eval \"$(declare -f missing | sed '1s/missing/host_missing/')\"\n"
+                   "missing() { [ \"$1\" = helper ] || host_missing \"$@\"; }\n")
+    result = run(env, "--role", "bot", "--method", "compose-image", "--helper", "--unattended")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "release v1.2.3 (this setup.sh)" in output
+    assert "invalid platform helper manifest; nothing was executed" in output
     assert " up " not in calls(env)
+    for path in (env["SHAZZZBOT_APP_DIR"], env["SHAZZZBOT_HELPER_DIR"]):
+        assert not Path(path).exists()

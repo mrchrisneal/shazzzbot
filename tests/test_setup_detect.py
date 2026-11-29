@@ -1,13 +1,21 @@
 import hashlib
+import io
 import json
+import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
+from shazzzbot.helper import footprint, generations
+from tests.test_setup_data import make_data_generation, write_selection
+from tools import build_helper, setup_files, setup_schedule
 from tools import setup_detect as D
+from tools.setup_data_consumer import selected
 from tools.setup_manage import managed_names
 
 IMAGE = "ghcr.io/mrchrisneal/shazzzbot"
@@ -59,7 +67,7 @@ def install(tmp_path, monkeypatch):
 
 
 def test_fresh_detection_has_no_side_effects_or_release_request(install, monkeypatch):
-    monkeypatch.setattr(D, "latest_release", lambda _url: pytest.fail("fresh install must not query releases"))
+    monkeypatch.setattr(D, "_run", lambda argv, *_args: [] if argv[0] == "docker" else pytest.fail("no request"))
     install.rows.clear()
     before = sorted(install.app.parent.rglob("*"))
     report = install.detect()
@@ -84,11 +92,44 @@ def test_owned_any_name_install_is_current_and_never_exposes_environment(install
     assert not install.detect()["current"]
 
 
-@pytest.mark.parametrize(("latest", "expected"), [("v1.3.0", "v1.3.0 available"), ("v1.1.0", "current")])
-def test_detect_compares_numeric_versions(install, latest, expected):
+@pytest.mark.parametrize("fault", ["", "wrong-bind", "writable-proof", "missing-proof", "missing-data"])
+def test_managed_relay_discovery_uses_the_install_root(install, fault):
+    install.prepare(method="docker-run", role="relay")
+    legacy = install.app / "data"
+    legacy.mkdir(mode=0o700)
+    os.chown(legacy, 10001, -1)
+    prior = selected(install.app, ID, 10001)
+    active = make_data_generation(install.app, "data.20000101-000000.111111111111")
+    write_selection(install.app, active, prior)
+    folder = install.app / active.name
+    install.rows.pop()
+    row = install.rows[0]
+    row["labels"]["com.docker.compose.project.working_dir"] = ""
+    row["mounts"] = [
+        {"source": str(legacy if fault == "wrong-bind" else folder / "data"), "destination": "/data",
+         "type": "bind", "writable": True},
+        {"source": str(folder), "destination": "/run/shazzzbot-upgrade", "type": "bind",
+         "writable": fault == "writable-proof"},
+    ]
+    if fault == "missing-proof":
+        (folder / "committed").unlink()
+    if fault == "missing-data":
+        row["mounts"].pop(0)
+    assert str(folder) not in D._locations(install.rows, str(install.app))
+    output = install.detect(role="relay", explicit=False)
+    assert output["app"] == str(install.app)
+    assert output["state"] == ("partial" if fault else "installed")
+    recorded = [line for line in output["lines"] if line.startswith("Data directory:")]
+    assert recorded == ([] if fault else [f"Data directory: {folder / 'data'}"])
+
+
+@pytest.mark.parametrize(("target", "expected", "current"), [
+    ("v1.3.0", "v1.3.0 available", False), ("v1.10.0", "v1.10.0 available", False),
+    ("v1.1.0", "this setup.sh is v1.1.0", False), ("v1.2.3", "(current)", True)])
+def test_detect_compares_the_selected_release_numerically(install, target, expected, current):
     install.prepare()
-    report = install.detect(latest)
-    assert expected in report["summary"] and not report["current"]
+    report = install.detect(target)
+    assert expected in report["summary"] and report["current"] is current
 
 
 def test_missing_stopped_or_foreign_containers_make_an_install_partial(install):
@@ -148,8 +189,7 @@ def test_unknown_versions_and_builds_do_not_claim_a_current_install(install, mon
     for item in install.rows:
         item["labels"]["org.opencontainers.image.version"] = ""
         item["image"] = IMAGE + ":dev"
-    monkeypatch.setattr(D, "latest_release", lambda _url: "")
-    assert "version unknown (latest unavailable)" in install.detect("")["summary"]
+    assert "version unknown (release unknown)" in install.detect("v1.2.3")["summary"]
     install.prepare()
     assert "installed v1.2.3" in install.detect()["summary"]
 
@@ -269,6 +309,7 @@ def test_container_discovery_uses_only_safe_selected_fields(monkeypatch, tmp_pat
     found = D.containers(IMAGE)
     assert found[0]["name"] == "renamed" and found[0]["mounts"] == [{"source": str(tmp_path), "destination": "/config"}]
     assert calls[1][2:4] == ["--format", D.INSPECT] and ".Env" not in D.INSPECT
+    assert ".State.Health" not in D.INSPECT and '{{with index .State "Health"}}' in D.INSPECT
     raw["image"], raw["labels"] = "other:latest", {}
     assert D.containers(IMAGE) == []
     raw["labels"] = {"com.docker.compose.service": "docker-proxy"}
@@ -276,6 +317,158 @@ def test_container_discovery_uses_only_safe_selected_fields(monkeypatch, tmp_pat
     raw["labels"] = None
     raw["image"] = "shazzzbot-" + "a" * 16 + ":dev"
     assert D.containers(IMAGE)[0]["name"] == "renamed"
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("short-inspect-id", "invalid Docker container identities"),
+    ("non-string-inspect-id", "invalid Docker container identities"),
+    ("mixed-list-widths", "invalid Docker container identities"),
+    ("labels", "invalid Docker inspection for data preflight"),
+    ("mounts", "invalid Docker inspection for data preflight"),
+    ("running", "invalid Docker inspection for data preflight"),
+    ("state", "invalid Docker inspection for data preflight"),
+])
+def test_data_inventory_refuses_malformed_complete_inspections(monkeypatch, fault, message):
+    first, second = "1" * 64, "2" * 64
+    listed = [first, second]
+    ready = {"id": first, "labels": None, "mounts": [], "running": False, "state": "created"}
+    malformed = {**ready, "id": second}
+    if fault == "short-inspect-id":
+        malformed["id"] = second[:12]
+    elif fault == "non-string-inspect-id":
+        malformed["id"] = 2
+    elif fault == "mixed-list-widths":
+        listed[0] = first[:12]
+    else:
+        malformed[fault] = {"labels": [], "mounts": None, "running": 0, "state": "unknown"}[fault]
+    output = "\n".join(json.dumps(item) for item in (ready, malformed)).encode()
+    docker = Mock(side_effect=["\n".join(listed).encode(), output])
+    monkeypatch.setattr(D, "_run", docker)
+    with pytest.raises(ValueError) as refused:
+        D.data_inventory()
+    assert str(refused.value) == message
+    assert docker.call_args_list == [
+        call(["docker", "ps", "-aq", "--no-trunc"]),
+        call(["docker", "inspect", "--format", D.INSPECT, *listed]),
+    ]
+
+
+@pytest.mark.parametrize("adapter", [D.data_environment, D.data_image])
+@pytest.mark.parametrize("identifier", ["1" * 12, "A" * 64])
+def test_data_inspection_adapters_refuse_invalid_ids_before_docker(monkeypatch, adapter, identifier):
+    docker = Mock()
+    monkeypatch.setattr(D, "_run", docker)
+    with pytest.raises(ValueError) as refused:
+        adapter(identifier)
+    assert str(refused.value) == "invalid Docker container identity"
+    docker.assert_not_called()
+
+
+def test_data_environment_returns_only_data_settings(monkeypatch):
+    values = ["HEARTBEAT=/data/heartbeat", "RELAY_DIR=/data/relay", "SHAZZZBOT_CONFIG=/config/config.toml",
+              "SHAZZZBOT_DATA_GENERATION=data.current", "OTHER=fixture", "IGNORED"]
+    docker = Mock(return_value=json.dumps(values).encode())
+    monkeypatch.setattr(D, "_run", docker)
+    assert D.data_environment("1" * 64) == {
+        "HEARTBEAT": "/data/heartbeat", "RELAY_DIR": "/data/relay", "SHAZZZBOT_CONFIG": "/config/config.toml",
+        "SHAZZZBOT_DATA_GENERATION": "data.current",
+    }
+    docker.assert_called_once_with(["docker", "inspect", "--format", "{{json .Config.Env}}", "1" * 64])
+
+
+@pytest.mark.parametrize("raw", [b"{", b"{}", b"[123]", b'["HEARTBEAT"]', b'["RELAY_DIR=/a","RELAY_DIR=/b"]'])
+def test_data_environment_refuses_malformed_or_duplicate_settings(monkeypatch, raw):
+    monkeypatch.setattr(D, "_run", Mock(return_value=raw))
+    with pytest.raises(ValueError) as refused:
+        D.data_environment("1" * 64)
+    assert str(refused.value) == "invalid Docker environment for data preflight"
+
+
+@pytest.mark.parametrize("digest", ["sha256:" + "1" * 64, IMAGE + ":latest", "sha256:" + "A" * 64])
+def test_data_image_requires_a_full_canonical_digest(monkeypatch, digest):
+    docker = Mock(return_value=f"{digest}\n".encode())
+    monkeypatch.setattr(D, "_run", docker)
+    if digest == "sha256:" + "1" * 64:
+        assert D.data_image("1" * 64) == digest
+    else:
+        with pytest.raises(ValueError) as refused:
+            D.data_image("1" * 64)
+        assert str(refused.value) == "invalid Docker data candidate image"
+    docker.assert_called_once_with(["docker", "inspect", "--format", "{{.Image}}", "1" * 64], cap=128)
+
+
+@pytest.mark.parametrize(("state", "status"), [
+    ("ready", "installed; startup schedule present"),
+    ("pending", "partial or broken: helper generation pending"),
+    ("changed-archive", "partial or broken: helper generation"),
+    ("changed-entry", "partial or broken: helper generation"),
+])
+def test_helper_detection_reports_the_verified_generation(setup, state, status):
+    cfg, _, program, config = setup
+    home, hook = config.parent, footprint.HOOK
+    schedule = hook.parent.parent.parent / "schedule.json"
+    schedule.chmod(0o600)
+    with io.BytesIO() as buffer:
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("TRUST_FORMAT", "2\n")
+        raw = buffer.getvalue()
+    entry = build_helper.entry_source(Path(__file__).resolve().parents[1] / "shazzzbot-helper-unraid.py")
+    with footprint.open_home(home) as fd:
+        active = generations.stage(fd, raw, config.read_bytes(), hashlib.sha256(raw).hexdigest(),
+                                   archive_format=2, bundle=(entry, b"{}"))
+    owner = cfg["_install_id"]
+    setup_files.write_safe(hook, setup_schedule.generation_hook(
+        home, hook, entry, owner, active, None, pending=state == "pending",
+    ))
+    footprint.record_identity(home, owner)
+    program.unlink()
+    (home / "policy.json").unlink()
+    if state.startswith("changed-"):
+        folder = home / "generations" / active["id"]
+        name = "helper.pyz" if state == "changed-archive" else "shazzzbot-helper-unraid.py"
+        setup_files.write_safe(folder / name, b"changed contents")
+    paths = (hook, schedule, *home.rglob("*"))
+    before = {path: path.read_bytes() for path in paths if path.is_file()}
+    assert D._helper(str(home), str(hook.parent)) == [
+        "Helper: " + status, "Helper entry: " + str(hook),
+        "Helper schedule: " + str(schedule),
+    ]
+    assert {path: path.read_bytes() for path in (hook, schedule, *home.rglob("*")) if path.is_file()} == before
+
+
+@pytest.mark.parametrize(("name", "running", "leftover"), [
+    ("shazzzbot-prev-20260101-000000.aaaaaaaaaaaa", False, True),
+    ("shazzzbot-proxy-new-20260101-000000.aaaaaaaaaaaa", False, True),
+    ("shazzzbot-prev-20260101-000000.aaaaaaaaaaaa", True, False),
+    ("shazzzbot-prev-later", False, False),
+])
+def test_stopped_kept_containers_are_flagged_as_leftovers(monkeypatch, tmp_path, name, running, leftover):
+    raw = {"id": "a" * 12, "name": "/" + name, "image": IMAGE + ":v1.2.3", "labels": row(tmp_path)["labels"],
+           "mounts": [], "running": running}
+    monkeypatch.setattr(D, "_run", lambda argv, *_: (("a" * 12) if argv[1] == "ps" else json.dumps(raw)).encode())
+    assert D.containers(IMAGE)[0]["leftover"] is leftover
+
+
+def test_only_a_leftover_of_the_active_install_is_ignored(install):
+    from tools import setup_verify
+
+    active, kept = install.rows[0], {**row(install.app, running=False), "name": "kept", "leftover": True}
+    assert setup_verify.bot(IMAGE, [active, kept]) is active
+    foreign = {**kept, "labels": {**kept["labels"], "org.shazzzbot.install": "b" * 32}}
+    with pytest.raises(setup_verify.Cannot):
+        setup_verify.bot(IMAGE, [active, foreign])
+    unlabelled = {**active, "labels": {}}
+    with pytest.raises(setup_verify.Cannot):
+        setup_verify.bot(IMAGE, [unlabelled, {**kept, "labels": {}}])
+    malformed = {"org.shazzzbot.install": "not-an-id"}
+    with pytest.raises(setup_verify.Cannot):
+        setup_verify.bot(IMAGE, [{**active, "labels": malformed}, {**kept, "labels": malformed}])
+    install.prepare()
+    clean = install.detect()["summary"]
+    install.rows.append(kept)
+    assert install.detect()["summary"] == clean
+    install.rows.remove(active)
+    assert "owned application container" in install.detect()["summary"]
 
 
 @pytest.mark.parametrize("bad", ["not-an-id", "a" * 65])
@@ -326,25 +519,10 @@ def test_versions_repositories_and_control_characters():
             D._path(value)
 
 
-@pytest.mark.parametrize("url", ["http://example.com", "https://user:pass@example.com", "https:///none",
-                                 "https://example.com?key=fixture", "https://example.com#fragment", "https://["])
-def test_release_checks_refuse_unsafe_urls(url):
-    assert D.latest_release(url) == ""
-
-
-@pytest.mark.parametrize("body", [{"tag_name": "v1.2.3"}, {}, [], {"tag_name": "not-a-version"}])
-def test_release_json_is_validated(monkeypatch, body):
-    monkeypatch.setattr(D, "_run", lambda *_args: json.dumps(body).encode())
-    expected = "v1.2.3" if body == {"tag_name": "v1.2.3"} else ""
-    assert D.latest_release("https://example.com/releases/latest") == expected
-
-
-def test_release_errors_and_detection_errors_are_clean(install, monkeypatch):
-    for error in (OSError(), ValueError(), subprocess.TimeoutExpired("docker", 5)):
-        def fail(*_args, error=error):
-            raise error
-        monkeypatch.setattr(D, "_run", fail)
-        assert D.latest_release("https://example.com") == ""
+@pytest.mark.parametrize("error", [OSError(), ValueError(), subprocess.TimeoutExpired("docker", 5)])
+def test_detection_errors_are_clean(install, monkeypatch, error):
+    def fail(*_args):
+        raise error
     monkeypatch.setattr(D, "containers", fail)
     assert install.detect()["state"] == "unavailable"
 
@@ -404,11 +582,12 @@ def test_unhealthy_or_restarting_application_is_not_current(install, health, sta
 
 
 def test_pool_paths_resolve_read_only_and_missing_default_does_not_hide_relay(monkeypatch, tmp_path):
-    from shazzzbot.helper import footprint
+    from tools import setup_data
 
-    monkeypatch.setattr(footprint, "resolve_home", lambda path: tmp_path / path.name)
+    monkeypatch.setattr(setup_data, "resolve_app_share", lambda path: tmp_path / path.name)
     assert D._install_path("/mnt/user/appdata/unit") == str(tmp_path / "unit")
-    monkeypatch.setattr(footprint, "resolve_home", lambda _path: (_ for _ in ()).throw(ValueError("not mounted")))
+    assert D._install_path("/mnt/user0/appdata/unit") == str(tmp_path / "unit")
+    monkeypatch.setattr(setup_data, "resolve_app_share", lambda _path: (_ for _ in ()).throw(ValueError("not mounted")))
     monkeypatch.setattr(D, "DEFAULTS", ("/mnt/user/appdata/missing", "/var/lib/shazzzbot-relay"))
     assert D._locations([], "") == ["/var/lib/shazzzbot-relay"]
     with pytest.raises(ValueError):
@@ -416,7 +595,7 @@ def test_pool_paths_resolve_read_only_and_missing_default_does_not_hide_relay(mo
 
 
 def test_fuse_mounts_resolve_the_application_directory_not_its_files_or_data(install, monkeypatch):
-    from shazzzbot.helper import footprint
+    from tools import setup_data
 
     install.prepare()
     fuse = Path("/mnt/user/appdata/app")
@@ -427,7 +606,7 @@ def test_fuse_mounts_resolve_the_application_directory_not_its_files_or_data(ins
         assert path == fuse
         return install.app
 
-    monkeypatch.setattr(footprint, "resolve_home", resolve)
+    monkeypatch.setattr(setup_data, "resolve_app_share", resolve)
     install.rows[0]["labels"]["com.docker.compose.project.working_dir"] = ""
     install.rows[0]["mounts"] = [{"source": str(fuse / "config.toml"), "destination": "/config/config.toml"},
                                  {"source": str(fuse / "data"), "destination": "/data"}]

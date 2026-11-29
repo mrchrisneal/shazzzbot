@@ -20,5 +20,6 @@ htmlcov/
 
 # Local tool output.
 .cloudflare/
+/.playwright-mcp/
 *.jsonl
 docs/demo/pyodide/

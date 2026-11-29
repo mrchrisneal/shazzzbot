@@ -25,6 +25,8 @@ def parse(sessions: list[dict]) -> Counter[str]:
 
 async def streams(session: aiohttp.ClientSession, url: str, key: str) -> Counter[str]:
     async with session.get(url.rstrip("/") + "/Sessions", params={"activeWithinSeconds": "120"},
-                           headers={"Authorization": f'MediaBrowser Token="{key}"'}) as r:
+                           headers={"Authorization": f'MediaBrowser Token="{key}"'}, allow_redirects=False) as r:
+        if 300 <= r.status < 400:
+            raise ValueError("Jellyfin returned a redirect")
         r.raise_for_status()
         return parse(await r.json())

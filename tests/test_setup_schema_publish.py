@@ -188,6 +188,7 @@ def test_crash_after_publication_before_seal_can_restore_the_original(config_hom
         transaction.migrate_config(home, original, candidate, "1.0.0", folder)
     assert config.read_bytes() == candidate
     assert transaction.manifest(folder)["files"]["app/config.toml"]["after"] == transaction.digest(candidate)
+    monkeypatch.setattr(transaction, "write_at", actual_write)
     transaction.restore_snapshot(folder, home, home.parent / "helper")
     assert config.read_bytes() == original
     assert stat.S_IMODE(config.stat().st_mode) == 0o600

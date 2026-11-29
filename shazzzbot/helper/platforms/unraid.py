@@ -9,9 +9,9 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from .. import files, process, security
+from .. import files, footprint, process, security
 from ..constants import MAX_UPDATE
-from . import ups_shutdown
+from . import telemetry, ups_shutdown
 from .base import Query
 
 BIN = {"vm": "/usr/bin/virsh", "container": "/usr/bin/docker", "stack": "/usr/bin/docker",
@@ -35,6 +35,7 @@ USER_SCRIPTS = Path("/boot/config/plugins/user.scripts/scripts")
 
 
 DISKS = Path("/var/local/emhttp/disks.ini")
+VAR = Path("/var/local/emhttp/var.ini")
 NFS_EXPORTS = Path("/etc/exports")
 NFS_FOLDER = Path("/etc/exports.d")
 
@@ -47,12 +48,16 @@ TASK_CHECK = Path(
 TASK_BACKUP = Path(
   "/tmp/appdata.backup"  # nosec B108 -- fixed Unraid state path, opened via root-owned no-follow walk; reviewed 2026-11
 )
+TASK_INTEGRITY = Path(
+    "/var/tmp"  # nosec B108 -- fixed plugin source, root-owned no-follow reads; reviewed 2026-11
+)
 
 TASK_PATHS = {"cron.d": Path("/etc/cron.d"), "crontabs": Path("/var/spool/cron/crontabs"),
               "user.scripts": Path("/boot/config/plugins/user.scripts"),
               "user.scripts.state": TASK_SCRIPTS, "unraidcheck": TASK_CHECK,
               "appdata.backup": TASK_BACKUP, "parity": Path("/boot/config"),
               "localtime": Path("/etc/localtime"), "emhttp": Path("/var/local/emhttp"),
+              "integrity": TASK_INTEGRITY, "proc": Path("/proc"),
               **{"cron." + period: Path("/etc/cron." + period) for period in ("hourly", "daily", "weekly", "monthly")}}
 
 
@@ -158,23 +163,70 @@ def checked_compose(path: Path) -> None:
         raise ValueError("compose external files or encoded YAML are forbidden")
 
 
+def parity_refusal(op: str) -> str:
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    try:
+        parser.read_string("[array]\n" + footprint._read(VAR).decode())
+        if parser.sections() != ["array"] or parser.defaults():
+            return "state unavailable"
+        values = (parser["array"][key] for key in ("mdState", "mdResyncAction", "mdResyncPos", "mdResync"))
+        state, action, position, resync = (
+            value[1:-1] if value.startswith('"') and value.endswith('"') else value for value in values)
+        if not all(value.isascii() and value.isdecimal() for value in (position, resync)):
+            return "state unavailable"
+        pos, active = int(position), int(resync)
+    except (OSError, ValueError, KeyError, configparser.Error):
+        return "state unavailable"
+    if state != "STARTED":
+        return "array not started"
+    if action != "check" and not action.startswith("check "):
+        return "other operation"
+    if op in {"check", "nocorrect"}:
+        return "already running" if pos or active else ""
+    if pos == 0:
+        return "not running"
+    if op == "pause" and active == 0:
+        return "already paused"
+    if op == "resume" and active != 0:
+        return "not paused"
+    return ""
+
 
 class Unraid:
     operations = OPS
-    readonly = frozenset({"tasks", "ups_shutdown"})
+    readonly = frozenset({"tasks", "telemetry", "ups_shutdown", "vms"})
 
+    def __init__(self) -> None:
+        self._telemetry = telemetry.Reader("/proc", "/sys")
 
     async def ensure_safe(self, accept_flash_share: bool = False) -> None:
         await ensure_flash_safe(accept_flash_share)
 
-    async def read(self, action: str, timeout: float, cap: int) -> dict[str, Any]:
+    async def read(self, action: str, timeout: float, cap: int, query: Query, smart: bool = True) -> dict[str, Any]:
         from .. import readings
 
+        if action == "vms":
+            groups = []
+            for state in ("--all", "--state-running", "--state-paused"):
+                names = await query([BIN["vm"], "list", state, "--name"])
+                if not isinstance(names, list) or len(names) > 200:
+                    raise ValueError("invalid VM inventory")
+                checked = [security.target_name(name) for name in names]
+                if len(set(checked)) != len(checked):
+                    raise ValueError("duplicate VM names")
+                groups.append(set(checked))
+            all_names, running, paused = groups
+            if running & paused or not running <= all_names or not paused <= all_names:
+                raise ValueError("VM inventory changed during collection")
+            return {"running": sorted(running), "paused": sorted(paused),
+                    "stopped": sorted(all_names - running - paused)}
         if action == "ups_shutdown":
             return await asyncio.to_thread(ups_shutdown.read, ups_shutdown.CONFIG, cap)
+        if action == "telemetry":
+            return await asyncio.to_thread(telemetry.wire_sample, self._telemetry)
         if action != "tasks":
             raise ValueError("unknown read-only capability")
-        return await readings.gather(TASK_PATHS, timeout, cap)
+        return await readings.gather(TASK_PATHS, timeout, cap, smart)
 
     def target(self, family: str, args: dict[str, Any]) -> str:
         if family == "parity":
@@ -223,6 +275,8 @@ class Unraid:
             return ([binary, "compose", "--project-directory", str(project), "-p", name,
                      "-f", str(compose_files[0]), op] + (["-d"] if op == "up" else []))
         if family == "parity":
+            if reason := parity_refusal(op):
+                raise ValueError(f"parity state refused: {reason}")
             return [binary, *OPS[family][op]]
         if family == "smart":
             ini = configparser.ConfigParser(interpolation=None)

@@ -1,0 +1,237 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--role",
+    "bot",
+    "--method",
+    "compose-image",
+    "--no-helper",
+    "--unattended",
+    "--version",
+    "v1.0.0"
+  ],
+  "entries": [
+    {
+      "path": "/capture/install/compose-image/app",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/app/.env",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f54119da52039285a6d0fcb7f226a01f5a09f2d814c832120a62f3ec17e852c2"
+    },
+    {
+      "path": "/capture/install/compose-image/app/.setup-identity",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "bbc5faf9d9ff893bc45edf2b2de7d489677be1d30035e667b1bf89cabf7ec91d"
+    },
+    {
+      "path": "/capture/install/compose-image/app/.setup-state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "bbc0fd9d103e2472ca2da906f91bdd161b00ad88d716f4bdec544d54fd2f9673"
+    },
+    {
+      "path": "/capture/install/compose-image/app/compose.yaml",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "7b74ae7d651076732baa0fae033028398b76cead2965b66d2a5452ae0cf0b578"
+    },
+    {
+      "path": "/capture/install/compose-image/app/config.toml",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "fa38edb76b998e41e250b2f08440f22c7e6ef5883d0466caf257828bd309ef0e"
+    },
+    {
+      "path": "/capture/install/compose-image/app/data",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/app/docker-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/app/docker-proxy/haproxy.cfg",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "3a95bfe9cbd5f94799eb49440f36aab793bb555c393bd64bb275588760c6459b"
+    },
+    {
+      "path": "/capture/install/compose-image/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/backups/20261127-195024.10aa24a43435",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/backups/20261127-195024.10aa24a43435/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "ec790aaabafc667e4e5182dc0a06042f503798b70d84f00f6e9583852406087d"
+    },
+    {
+      "path": "/capture/install/compose-image/backups/install-identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e47c728d178692736ee13dd0abb65b39100addc307afc715b2aa9befe64aec53"
+    },
+    {
+      "path": "/capture/install/compose-image/backups/wizard-answers.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "8c8eb54a318f620c0b90c6ec3c4fbb352d0d8307eabc3b64376a8d1f12fd0ff7"
+    },
+    {
+      "path": "/capture/install/compose-image/compose_docker-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6581b4eaaa9ffe46048b8e914b2387772095d4205de7d3033f625688e1cefb18"
+    },
+    {
+      "path": "/capture/install/compose-image/compose_shazzzbot",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6581b4eaaa9ffe46048b8e914b2387772095d4205de7d3033f625688e1cefb18"
+    },
+    {
+      "path": "/capture/install/compose-image/ids",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/compose-image/ids/37f8586f5a53cc962c44b5084ef9d8ac42ca81339e5552268520240a7c8b95dd",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a984e8aba49a52fae71f76c58c8aa8e9a5ad7c2ad2de7987ed0049bf8a117a38"
+    },
+    {
+      "path": "/capture/install/compose-image/ids/e7fabeb0d32d324d6974bbbda93597a974c16fc3c7431b5fb98599657164a812",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a1a3b534be76a92701b4199adad8d745f4e898f655ab8b5755e991a9e68b4964"
+    },
+    {
+      "path": "/capture/install/compose-image/image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/compose-image/image-pin",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "878dfc2f53d03a3cf74f65b8951f8d47f16f13655f4f3fcc208509247652d1cf"
+    },
+    {
+      "path": "/capture/install/compose-image/image_37f8586f5a53cc962c44b5084ef9d8ac42ca81339e5552268520240a7c8b95dd",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/compose-image/image_e7fabeb0d32d324d6974bbbda93597a974c16fc3c7431b5fb98599657164a812",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/compose-image/net",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "b0c786ad9bf243509376a101cd7bfa72418d47a295124a9bc7f1883b2527e0f1"
+    },
+    {
+      "path": "/capture/install/compose-image/net-owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "33f510cd5f55f295c8fdba667586e51d89e0cf20d5eb32796ec529e5099839b3"
+    },
+    {
+      "path": "/capture/install/compose-image/owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "33f510cd5f55f295c8fdba667586e51d89e0cf20d5eb32796ec529e5099839b3"
+    },
+    {
+      "path": "/capture/install/compose-image/run_docker-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/compose-image/run_shazzzbot",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/compose-image/running-image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "839d5710e759055555f4cddc6f932137c2ec31dc6ebbcc285acc87a96ecbafc4"
+    },
+    {
+      "path": "/capture/install/compose-image/runtime_37f8586f5a53cc962c44b5084ef9d8ac42ca81339e5552268520240a7c8b95dd",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "7f0ee5cc4e7ed64cf1117d6cfaaf06a8b57f578e784bba037d1ed352280048fa"
+    },
+    {
+      "path": "/capture/install/compose-image/runtime_e7fabeb0d32d324d6974bbbda93597a974c16fc3c7431b5fb98599657164a812",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "fcdb2777fd0843a070eded6a98b1af11f914cc344ed6e72729009e4b17c4fd04"
+    },
+    {
+      "path": "/capture/install/compose-image/state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a4ecc5c87d811bbff7a118c17ef8cf83318cb623a103c15b8549089aa2a7f0ac"
+    }
+  ]
+}

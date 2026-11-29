@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createConfigHistory, currentMix, setRender } from "./renderedit.js";
+import { createConfigHistory, currentMix, lintSummary, setRender } from "./renderedit.js";
 
 const S = ["system", "history", "services", "tasks"];
 const doc = 'title = "T"\n\n[render]\n# keep me\nsystem = "image"  # note\n"tasks" = \'text\'\n\n[tasks]\nx = 1\n';
@@ -36,5 +36,13 @@ for (const bad of ['title = """\n[render]\n"""\n', 'render = { system = "text" }
   h.push("a"); h.push("b");
   assert.equal(h.pop("b"), "a", "entries equal to the current text are skipped");
   assert.equal(h.can("z"), false);
+}
+{
+  const err = (line, message) => ({ line, message, severity: "error" });
+  assert.equal(lintSummary([]), "");
+  assert.equal(lintSummary([{ line: 2, message: "w", severity: "warning" }]), "");
+  assert.equal(lintSummary([err(3, "bad")]), "Line 3: bad");
+  assert.equal(lintSummary([{ line: 1, message: "w", severity: "warning" }, err(4, "a"), err(9, "b"), err(12, "c")]),
+    "Line 4: a (+2 more)");
 }
 console.log("renderedit ok");

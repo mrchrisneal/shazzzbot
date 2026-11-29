@@ -10,6 +10,38 @@ from shazzzbot.config import DEFAULT_THRESHOLDS as TH
 from shazzzbot.host import Snapshot
 
 
+def test_unavailable_snapshot_rows_do_not_raise_alerts_or_report_zeroes():
+    snapshot = Snapshot.unavailable()
+    rows = {row.label: row for row in sysimage.rows(snapshot, TH)}
+    assert rows["Uptime"].text == rows["RAM"].text == rows["Load"].text == "-"
+    assert rows["CPU"].text == "-    (iowait -)"
+    assert rows["Disk I/O"].cols == ("R -", "W -", "(busiest -)")
+    assert all(value.endswith(" -") for title in ("Net I/O", "Net total") for value in rows[title].cols)
+    assert all(row.level == row.dot == panel.FINE and row.fill is None for row in rows.values())
+    assert sysimage.cores(None) == ["-"]
+    assert sysimage.status_rows([], [], [], None, False, activity_known=False)[1].text == "-"
+    snapshot.cpu_pct = 0
+    snapshot.net_rx_mbps = 0
+    rows = {row.label: row for row in sysimage.rows(snapshot, TH)}
+    assert rows["CPU"].text == "0%    (iowait -)"
+    assert rows["Net I/O"].cols[0].endswith(" 0.0 Kbps")
+
+
+def test_api_system_rows_distinguish_dashes_and_measured_zero():
+    sample = Snapshot.unavailable()
+    unknown = {row.label: row for row in sysimage.rows(sample, TH, api=True)}
+    missing = ("Hostname", "OS", "Uptime", "RAM", "Cores", "Temp", "Load", "Array")
+    assert all(unknown[key].text == "-" and unknown[key].dot == panel.FINE for key in missing)
+    sample.cpu_pct, sample.disk_write_mbs, sample.net_rx_mbps = 0, 0, 0
+    sample.net_rx_bytes = sample.net_tx_bytes = 0
+    partial = {row.label: row for row in sysimage.rows(sample, TH, api=True)}
+    assert partial["CPU"].text == "0%    (iowait -)"
+    assert partial["Disk I/O"].cols == ("R -", "W 0.0 KB/s", "(busiest -)")
+    assert partial["Net I/O"].cols[0].endswith(" 0.0 Kbps") and partial["Net I/O"].cols[1].endswith(" -")
+    assert all(value.endswith(" 0.0KB") for value in partial["Net total"].cols)
+    assert "Net total" not in {row.label for row in sysimage.rows(sample, TH)}
+
+
 @pytest.mark.parametrize("state,level,colour", [("OL CHRG", panel.FINE, charts.GREEN),
                                                ("OB", panel.WARNING, charts.YELLOW),
                                                ("OB LB", panel.CRITICAL, charts.RED),
@@ -257,16 +289,16 @@ def test_system_capacity_keeps_units_and_load_stays_a_count_in_all_views(monkeyp
     table = sysimage.rows(Snapshot(uptime_s=7200, ram_used_mb=1024, ram_total_mb=2048, load=(1.0, 0.5, 0.1)),
                           TH, usage=(2**30, 2**31))
     rows = {r.label: r for r in table}
-    assert rows["RAM"].text.startswith("1.0GB/2.0GB")
-    assert rows["Array"].text.startswith("1.0TB/2.0TB")
+    assert rows["RAM"].text.startswith("1.1GB/2.1GB")
+    assert rows["Array"].text.startswith("1.1TB/2.2TB")
     assert rows["Load"].cols == ("1.00 (1m)", "0.50 (5m)", "0.10 (15m)")
     section = sysimage.section("System", "", "soon", table, None)
     text, rich = view.text(section).description, str(view.rich(section).to_dict())
-    assert all(value in text and value in rich for value in ("1.0GB/2.0GB", "1.0TB/2.0TB", "1.00 (1m)"))
+    assert all(value in text and value in rich for value in ("1.1GB/2.1GB", "1.1TB/2.2TB", "1.00 (1m)"))
     with patch.object(sysimage, "_text", wraps=sysimage._text) as draw:
         assert sysimage.render(table, now=123.0).startswith(b"\x89PNG")
     labels = [call.args[4] for call in draw.call_args_list]
-    assert "1.00" in labels and any("1.0GB/2.0GB" in label for label in labels)
+    assert "1.00" in labels and any("1.1GB/2.1GB" in label for label in labels)
 
 
 def test_tasks_row_lists_at_most_three_running_tasks_one_per_line():
@@ -299,3 +331,191 @@ def test_ups_without_data_keeps_its_shutdown_note_on_its_own_line():
     field = next(f for f in view.rich(sysimage.section("System", "", "", [row], None)).fields if f.name == "UPS")
     assert field.value.startswith("no data")
     assert "\n(off after 10m on battery)" in field.value
+
+
+@pytest.mark.parametrize("reading,load", [
+    (ups.Reading(("OL",), 97, 2520, 23, 115), "23% load (115 W)"),
+    (ups.Reading(("OL",), 97, 2520, 23, 115, True), "23% load (~115 W)"),
+    (ups.Reading(("OL",), 97, 2520, 23), "23% load"),
+    (ups.Reading(("OL",), 97, 2520, None, 115), "115 W"),
+    (ups.Reading(("OL",), 97, 2520), ""),
+])
+def test_ups_load_and_watts_follow_the_status_in_every_render(reading, load):
+    row = sysimage.ups_row(reading, TH)
+    assert row.lines == ("97% - 42m left", "Online", *[load] * bool(load)) and not row.issues
+    assert row.marks == (panel.FINE, panel.FINE, *[panel.FINE] * bool(load))
+    part = "Online" + (", " + load if load else "")
+    assert "".join(str(text) for text, _ in row.spans).endswith(part)
+    section = sysimage.section("System", "", "", [row], None)
+    assert load in view.text(section).description
+    assert load in next(f.value for f in view.rich(section).fields if f.name == "UPS").replace("\\~", "~")
+    with patch.object(sysimage, "_text", wraps=sysimage._text) as draw:
+        sysimage.render([row], now=123)
+    assert part in "".join(call.args[4] for call in draw.call_args_list)
+
+
+def test_ups_overload_with_a_shutdown_note_keeps_the_load_in_the_issue():
+    reading = ups.Reading(("OL", "OVER"), 97, 2520, 120, 600)
+    row = sysimage.ups_row(reading, TH, {"mode": "batt_level", "value": 40})
+    assert row.level == panel.CRITICAL
+    assert row.lines == ("97% - 42m left", "(off at 40%)", "Online, Overloaded", "120% load (600 W)")
+    assert row.marks == (panel.FINE, panel.FINE, panel.CRITICAL, panel.FINE)
+    section = sysimage.section("System", "", "", [row], None)
+    assert section.issues == [(panel.CRITICAL, "UPS: 97% - 42m left  Online, Overloaded  120% load (600 W)")]
+
+
+@pytest.mark.parametrize("state", [("OB",), ("OL", "OVER")])
+def test_ups_load_stays_neutral_when_the_status_is_coloured(state):
+    row = sysimage.ups_row(ups.Reading(state, 97, 2520, 120, 600), TH)
+    assert row.spans[-1] == (", 120% load (600 W)", charts.TEXT)
+    assert row.spans[-2][1] in (charts.YELLOW, charts.RED)
+    assert row.marks[-1] == panel.FINE and row.marks[-2] > panel.FINE
+    text = view.text(sysimage.section("System", "", "", [row], None)).description
+    assert "\n" + " " * 11 + "120% load (600 W)\n" in text
+
+
+def test_worst_case_ups_row_keeps_every_value_in_text_and_rich():
+    from tests.test_image_widths import worst_table
+
+    row = next(r for r in worst_table() if r.label == "UPS")
+    section = sysimage.section("System", "", "", [row], None)
+    text = " ".join(view.text(section).description.split())
+    rich = " ".join(next(f.value for f in view.rich(section).fields if f.name == "UPS").replace("\\~", "~").split())
+    for value in ("100%", "4d 3h left", "(off after 99d 23h on battery)", "1000% load (~100000 W)",
+                  *ups.STATUS.values()):
+        assert value in text and value in rich
+
+
+def test_net_totals_row_only_when_counted_and_worst_case_keeps_both_values():
+    from tests.test_image_widths import worst_table
+
+    assert "Net total" not in [r.label for r in sysimage.rows(Snapshot(), TH)]
+    rows = sysimage.rows(Snapshot(net_rx_bytes=5 * 2**40, net_tx_bytes=3 * 2**30), TH)
+    labels = [r.label for r in rows]
+    assert labels.index("Net total") == labels.index("Net I/O") + 1
+    assert rows[labels.index("Net total")].cols == (f"{sysimage.DOWN} 5.5TB", f"{sysimage.UP} 3.2GB")
+    table = worst_table()
+    section = sysimage.section("System", "", "", table, None)
+    text = view.text(section).description
+    rich = next(f.value for f in view.rich(section).fields if f.name == "Net total")
+    for value in (f"{sysimage.DOWN} 999.9TB", f"{sysimage.UP} 999.9TB"):
+        assert value in text and value in rich
+    top = next(r for r in sysimage.rows(Snapshot(net_rx_bytes=2**64 - 1, net_tx_bytes=1), TH) if r.label == "Net total")
+    assert top.cols == (f"{sysimage.DOWN} 18.4EB", f"{sysimage.UP} 0.0KB")
+
+
+def _trend_table():
+    s = Snapshot(uptime_s=86400, cpu_pct=12, cpu_cores=[0, 100, 50, 120, float("nan")])
+    return sysimage.rows(s, TH)
+
+
+def test_trends_plot_each_series_in_the_window_and_sum_disk_and_net():
+    from shazzzbot.glyphs import NO_DATA
+    from shazzzbot.spark import TREND_WIDTH, spark
+
+    now, window = 1000.0, 100.0
+    rows = [(now - 200, 99, 99, 99, 99, 99, 99), (now - 50, 10, 1, 2, 3, 4, 5), (now - 10, 20, 1, 7, 0, 1, 1),
+            (now + 50, 99, 99, 99, 99, 99, 99)]
+    got = sysimage.trends(rows, window, now)
+    assert set(got) == {"CPU", "RAM", "Disk I/O", "Net I/O"}
+    assert got["CPU"] == spark([(now - 50, 10), (now - 10, 20)], TREND_WIDTH, start=now - window, end=now)
+    assert got["Disk I/O"] == spark([(now - 50, 5), (now - 10, 7)], TREND_WIDTH, start=now - window, end=now)
+    assert got["Net I/O"] == spark([(now - 50, 9), (now - 10, 2)], TREND_WIDTH, start=now - window, end=now)
+    assert all(len(v) == TREND_WIDTH and NO_DATA in v for v in got.values())
+    assert got["RAM"] == spark([(now - 50, 1), (now - 10, 1)], TREND_WIDTH, start=now - window, end=now)
+    one = sysimage.trends([(now - 1, 5, 5, 5, 5, 5, 5)], window, now)
+    tiny = sysimage.trends([(now - 60, 5, 5, 5, 5, 5, 5), (now - 1, 5.0001, 5, 5, 5, 5, 5)], window, now)
+    assert len(one["CPU"]) == TREND_WIDTH and one["CPU"] != tiny["CPU"]
+    assert sysimage.trends(rows[:1] + rows[-1:], window, now) == {} == sysimage.trends([], window, now)
+
+
+def test_cores_strip_clamps_wraps_and_caps():
+    from shazzzbot.glyphs import BLOCKS
+
+    assert sysimage.cores([]) == []
+    assert sysimage.cores([0, 100, 50, 120, -5, float("nan")]) == [
+        BLOCKS[0] + BLOCKS[7] + BLOCKS[4] + BLOCKS[7] + BLOCKS[0] + BLOCKS[0]]
+    assert [len(x) for x in sysimage.cores([1] * 33)] == [16, 16, 1]
+    many = sysimage.cores([1] * 1000)
+    assert len(many) == 8 and many[-1] == BLOCKS[0] * 16 + " +872"
+
+
+def test_section_puts_trends_and_cores_under_their_rows_in_text_and_embed():
+    table = _trend_table()
+    trend = {"CPU": "c" * 15, "RAM": "r" * 15, "Disk I/O": "d" * 15, "Net I/O": "n" * 15}
+    section = sysimage.section("System", "", "soon", table, (panel.WARNING, "1 of 2 nodes ok (see logs)"),
+                               trend, ["ab", "cd"])
+    plain = sysimage.section("System", "", "soon", table, (panel.WARNING, "1 of 2 nodes ok (see logs)"))
+    assert section.issues == plain.issues and (panel.WARNING, "Nodes: 1 of 2 nodes ok (see logs)") in section.issues
+    rows = section.parts[0].rows
+    at = [cells for _, cells in rows].index(("CPU", next(c for _, c in rows if c[0] == "CPU")[1]))
+    assert rows[at + 1:at + 4] == [(panel.CONT, ("", "c" * 15)), (panel.FINE, ("Cores", "ab")),
+                                   (panel.CONT, ("", "cd"))]
+    assert rows[-1] == (panel.WARNING, ("Nodes", "1 of 2 nodes ok (see logs)"))
+    p = section.parts[0]
+    assert len(p.marks) == len(p.colours) == len(rows) - 1
+    text = view.text(section).description
+    for word in ("c" * 15, "r" * 15, "d" * 15, "n" * 15, "Cores", "ab", "cd"):
+        assert word in text
+    rich = view.rich(section)
+    fields = {f.name: f.value for f in rich.fields}
+    assert "c" * 15 in fields["CPU"] and "cd" in fields["Cores"] and "ab" in fields["Cores"]
+    assert "c" * 15 not in fields["Cores"] and f"\n{'c' * 15}" in fields["CPU"]
+    assert "r" * 15 in fields["RAM"] and "d" * 15 in fields["Disk I/O"] and "n" * 15 in fields["Net I/O"]
+
+
+def test_worst_case_trends_and_1000_cores_fit_text_and_embed_limits():
+    from shazzzbot.glyphs import BRAILLE
+    from shazzzbot.spark import TREND_WIDTH
+
+    s = Snapshot(uptime_s=86400, cpu_pct=100, cpu_cores=[100.0] * 1000)
+    table = sysimage.rows(s, TH, "Unraid 7.3.4", usage=(1, 2), hostname="h" * 40)
+    trend = {k: chr(ord(BRAILLE) + 0xff) * TREND_WIDTH for k in sysimage.SERIES}
+    section = sysimage.section("System", "", "soon", table, (panel.FINE, "3 nodes ok"), trend,
+                               sysimage.cores(s.cpu_cores))
+    text = view.text(section)
+    assert len(text.description) <= 4096
+    assert all(len(line) <= panel.WIDTH + 4 for line in text.description.splitlines() if "+872" in line)
+    rich = view.rich(section)
+    assert len(rich) <= 6000 and all(len(f.value) <= 1024 for f in rich.fields) and len(rich.fields) <= 25
+    assert "+872" in next(f.value for f in rich.fields if f.name == "Cores")
+
+
+def test_trends_and_cores_leave_the_image_table_and_png_unchanged():
+    table = _trend_table()
+    before = (list(table), sysimage.render(table, now=123))
+    sysimage.section("System", "", "soon", table, None, {"CPU": "c" * 15}, ["ab"])
+    assert (table, sysimage.render(table, now=123)) == before
+
+
+def test_tasks_row_names_the_worst_case_array_operation_in_every_view():
+    import re
+
+    from shazzzbot import jobs, unraid
+
+    a = unraid.Array("t", "7", "STARTED", False, unraid.Parity("junk", True, True, 100.0, 0, 0, 0, 0, 0))
+    active = jobs.active(None, a, frozenset({"btrfs balance"}), 3600.0, [], {})
+    name = "Array operation - 100% paused"
+    assert [n for _, n, _ in active] == [name, "Btrfs balance"]
+    tasks = sysimage.status_rows([], active, [], None, False, {})[1]
+    assert tasks.lines == ("2 tasks running:", name, "Btrfs balance") and tasks.dot == panel.WARNING
+    section = sysimage.section("System", "", "", [tasks], None)
+    text = [re.sub("\x1b\\[[0-9;]*m", "", line) for line in view.text(section).description.splitlines()]
+    assert any(line.strip() == name for line in text) and all(len(line) <= panel.WIDTH + 3 for line in text)
+    assert name in next(f.value for f in view.rich(section).fields if f.name == "Tasks")
+    with patch.object(sysimage, "_text", wraps=sysimage._text) as draw:
+        assert sysimage.render([tasks], now=123.0).startswith(b"\x89PNG")
+    assert any(name in str(call.args) for call in draw.call_args_list)
+
+
+def test_unmeasured_disk_io_totals_are_unknown_in_all_views():
+    from shazzzbot import view
+
+    rows = sysimage.rows(Snapshot(disk_io_unmeasured=["sda"], disk_read_mbs=12, disk_write_mbs=24,
+                                  disk_util_pct=75), TH)
+    io = next(row for row in rows if row.label == "Disk I/O")
+    assert io.text == "R -   W -   (busiest -)" and io.fill is None
+    section = sysimage.section("System", "", "", rows, None)
+    for embed in (view.text(section), view.rich(section)):
+        text = str(embed.to_dict())
+        assert "R -" in text and "W -" in text and "busiest -" in text

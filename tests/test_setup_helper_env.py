@@ -49,6 +49,29 @@ def test_added_key_preserves_other_bytes_and_rolls_back(journal):
     assert (app / ".env").read_bytes() == original
 
 
+def test_stage_wires_only_helper_fields_and_leaves_the_installed_pair_untouched(journal, tmp_path):
+    import tomllib
+
+    app, home, folder = journal
+    stage = tmp_path / "candidate"
+    stage.mkdir(mode=0o700)
+    original = 'UNRAID_API_KEY="fixture\\\\value" # keep exactly\nOTHER=keep\n'
+    settings = '[host]\nsource = "api"\n[unraid_api]\nurl = "https://unraid.example"\n'
+    setup_files.write_safe(stage / ".env", original.encode())
+    setup_files.write_safe(stage / "config.toml", settings.encode())
+    before = transaction.manifest(folder)
+    envsync.stage_env(stage, home, attach=True)
+    values = envsync.dotenv((stage / ".env").read_text())
+    assert (stage / ".env").read_text().startswith(original)
+    assert values["SHAZZZBOT_HELPER_KEY"] == "c" * 32
+    assert values["UNRAID_API_KEY"] == "fixture\\value"
+    cfg = tomllib.loads((stage / "config.toml").read_text())
+    assert cfg.pop("helper")["socket"] == "/run/shazzzbot-helper/helper.sock"
+    assert cfg == tomllib.loads(settings)
+    assert (app / ".env").read_text() == "OTHER=keep\n"
+    assert not (app / "config.toml").exists() and transaction.manifest(folder) == before
+
+
 def test_replaces_only_target_assignments_and_noop_keeps_mtime(journal):
     app, home, folder = journal
     setup_files.write_safe(app / ".env", b"OTHER=keep\nexport SHAZZZBOT_HELPER_KEY='old'\nHELPER_SOCKET_DIR=old")
@@ -181,3 +204,57 @@ def test_environment_module_entry_runs_real_transaction(journal, monkeypatch, ca
     runpy.run_path(envsync.__file__, run_name="__main__")
     assert capsys.readouterr().out == "1\n"
     assert b"SHAZZZBOT_HELPER_KEY=" in (app / ".env").read_bytes()
+
+
+def candidate_stage(tmp_path, config):
+    stage = tmp_path / "candidate"
+    stage.mkdir(mode=0o700)
+    setup_files.write_safe(stage / ".env", b"OTHER=keep\n")
+    setup_files.write_safe(stage / "config.toml", config.encode())
+    return stage
+
+
+COMMENTED = ('[host]\nsource = "api"\n# [helper]\n# socket = "/run/shazzzbot-helper/helper.sock"\n'
+             '# key_env = "SHAZZZBOT_HELPER_KEY"\n')
+
+
+def test_stage_activates_a_commented_helper_block_only_when_nothing_else_moves(journal, tmp_path):
+    import tomllib
+
+    _, home, _ = journal
+    stage = candidate_stage(tmp_path, COMMENTED)
+    envsync.stage_env(stage, home, attach=True)
+    assert tomllib.loads((stage / "config.toml").read_text())["helper"]["key_env"] == "SHAZZZBOT_HELPER_KEY"
+    (stage / "config.toml").unlink()
+    setup_files.write_safe(stage / "config.toml", (COMMENTED + "timeout = 5\n").encode())
+    with pytest.raises(ValueError, match="change other settings in config.toml"):
+        envsync.stage_env(stage, home, attach=True)
+    assert "# [helper]" in (stage / "config.toml").read_text()
+
+
+def test_stage_refuses_a_missing_identity_a_foreign_key_env_or_an_env_rewrite(journal, tmp_path, monkeypatch):
+    _, home, _ = journal
+    stage = candidate_stage(tmp_path, '[helper]\nsocket = "/run/shazzzbot-helper/helper.sock"\nkey_env = "MY_KEY"\n')
+    with pytest.raises(ValueError, match="does not match the installed helper"):
+        envsync.stage_env(stage, home, attach=True)
+    (stage / ".env").unlink()
+    setup_files.write_safe(stage / ".env", b"OTHER=keep\nMY_KEY=" + b"c" * 32 + b"\n")
+    envsync.stage_env(stage, home, attach=True)
+    monkeypatch.setattr(envsync, "updated_env", lambda *_: b"OTHER=changed\n")
+    with pytest.raises(ValueError, match="change other settings in .env"):
+        envsync.stage_env(stage, home, attach=False)
+    monkeypatch.delenv("SHAZZZBOT_HELPER_INODE")
+    with pytest.raises(ValueError, match="recorded helper directory identity"):
+        envsync.stage_env(stage, home, attach=False)
+
+
+def test_stage_without_attach_leaves_config_alone_and_a_wired_env_unwritten(journal, tmp_path, monkeypatch):
+    _, home, _ = journal
+    stage = tmp_path / "candidate"
+    stage.mkdir(mode=0o700)
+    setup_files.write_safe(stage / ".env", b"OTHER=keep\n")
+    envsync.stage_env(stage, home, attach=False)
+    assert envsync.dotenv((stage / ".env").read_text())["SHAZZZBOT_HELPER_KEY"] == "c" * 32
+    assert not (stage / "config.toml").exists()
+    monkeypatch.setattr(envsync, "write_safe", lambda *a, **k: pytest.fail("a wired .env is not rewritten"))
+    envsync.stage_env(stage, home, attach=False)

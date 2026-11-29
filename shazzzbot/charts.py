@@ -11,7 +11,7 @@ import threading
 import time
 from array import array
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime, tzinfo
 from typing import cast
 
@@ -29,6 +29,7 @@ MIN_WINDOW, MAX_WINDOW, DEFAULT_WINDOW = 300, 7 * DAY, 1800
 SPANS = ("5m", "15m", "30m", "1h", "2h", "6h", "12h", "24h", "3d", "7d")
 # Discord shows embed images about 400px wide, so draw at 2x with large type to stay legible on a phone.
 W, HEAD_H, CHART_H, DISK_H, KEY_H, KEY_W = 800, 52, 220, 220, 30, 54
+API_DISK_COLUMNS = 8
 FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
 BG, PANEL, GRID, TEXT, DIM = (43, 45, 49), (30, 31, 34), (58, 60, 67), (220, 221, 222), (148, 155, 164)
 SHADE = (15, 15, 17)  # PANEL under 50% black: marks spans with no samples
@@ -172,8 +173,9 @@ class History:
 
     def add(self, s: Snapshot, t: float | None = None) -> Row:
         """Append to the cache and return the row; store() then writes it to disk."""
-        row = array("d", (t or time.time(), s.cpu_pct, s.ram_pct, s.disk_read_mbs, s.disk_write_mbs,
-                          s.net_rx_mbps, s.net_tx_mbps, *s.cpu_cores))
+        read, write = (None, None) if s.disk_io_unmeasured else (s.disk_read_mbs, s.disk_write_mbs)
+        values = (s.cpu_pct, s.ram_pct, read, write, s.net_rx_mbps, s.net_tx_mbps)
+        row = array("d", (t or time.time(), *(math.nan if v is None else v for v in values), *(s.cpu_cores or ())))
         self.samples.append(row)
         while self.samples[0][0] < row[0] - self.keep:
             self.samples.popleft()
@@ -219,6 +221,8 @@ def num(v: float) -> str:
 
 
 def _measure(value: float, unit: str, *, axis: bool = False) -> str:
+    if not math.isfinite(value):
+        return "-"
     text = f"{value:g}" if axis else num(value)
     if len(text) > 9:
         text = f"{value:.1e}".replace("e+", "e")
@@ -234,15 +238,21 @@ def _nice(v: float) -> float:
     return float(10 * step)
 
 
-def _columns(samples: Sequence, idx: int, start: float, window: float, width: int) -> list:
-    """Peak per pixel column, so short spikes survive a long window."""
-    cols: list[float | None] = [None] * width
+def _columns(samples: Sequence, idx: int, start: float, window: float, width: int) -> Iterator[dict[int, float]]:
+    """Keep the peak per pixel column within each uninterrupted run."""
+    cols: dict[int, float] = {}
     for s in samples:
+        if not start <= s[0] <= start + window:
+            continue
+        if idx >= len(s) or not math.isfinite(s[idx]):
+            if cols:
+                yield cols
+                cols = {}
+            continue
         c = min(width - 1, int((s[0] - start) / window * width))
-        prev = cols[c] if c >= 0 else None
-        if c >= 0 and idx < len(s) and (prev is None or s[idx] > prev):  # rows from before a CPU change lack cores
-            cols[c] = s[idx]
-    return cols
+        cols[c] = max(cols.get(c, s[idx]), s[idx])
+    if cols:
+        yield cols
 
 
 def _runs(cols: list[int], cuts: list[tuple[int, int]]) -> list[list[int]]:
@@ -304,18 +314,19 @@ def plot(d: ImageDraw.ImageDraw, box: tuple[float, float, float, float], samples
     left, bottom = (0.0, y1 - y0) if floor else (x0, y1)
     cuts = [(min(width - 1, int((a - start) / (end - start) * width)),
              min(width - 1, int((b - start) / (end - start) * width))) for a, b in holes]
-    cols = _columns(samples, idx, start, end - start, width)
-    lo, top = limits([(s[0], s[idx]) for s in samples], start, end) if top is None else (0.0, top)
+    lo, top = limits([(s[0], s[idx]) for s in samples if idx < len(s)], start, end) if top is None else (0.0, top)
     span = top - lo
-    for run in _runs([c for c, value in enumerate(cols) if value is not None], cuts):
-        pts = [(left + c, bottom - max(0.0, min(1.0, (cols[c] - lo) / span if span else 0.0)) * (y1 - y0)) for c in run]
-        ink = 255 if layer is not None else colour
-        if len(pts) == 1:
-            x, y = pts[0]
-            radius = stroke / 2
-            target.ellipse((x - radius, y - radius, x + radius, y + radius), fill=ink)
-        else:
-            target.line(_smooth(pts), fill=ink, width=stroke, joint="curve")
+    ink = 255 if layer is not None else colour
+    for cols in _columns(samples, idx, start, end - start, width):
+        for run in _runs(sorted(cols), cuts):
+            pts = [(left + c, bottom - max(0.0, min(1.0, (cols[c] - lo) / span if span else 0.0)) * (y1 - y0))
+                   for c in run]
+            if len(pts) == 1:
+                x, y = pts[0]
+                radius = stroke / 2
+                target.ellipse((x - radius, y - radius, x + radius, y + radius), fill=ink)
+            else:
+                target.line(_smooth(pts), fill=ink, width=stroke, joint="curve")
     if layer is not None:
         d.bitmap((int(x0), int(y0)), layer, fill=colour)
 
@@ -361,12 +372,13 @@ def _chart(d: ImageDraw.ImageDraw, ld: ImageDraw.ImageDraw, fonts: tuple[Font, F
         if name and colour:
             d.rounded_rectangle((x - 6 - cap, base - cap, x - 6, base), 3, fill=colour)
             x -= cap + 12
-    top = fixed or _nice(max((s[i] for s in samples for i, _, _ in series), default=0) or 1)
+    peak = max((s[i] for s in samples for i, _, _ in series if i < len(s) and math.isfinite(s[i])), default=None)
+    top = fixed or _nice(peak or 1)
     width = px1 - px0
 
     def at(t: float) -> float:
         return px0 + max(0.0, min(1.0, (t - now + window) / window)) * width
-    for a, b in holes:
+    for a, b in ((now - window, now),) if samples and peak is None else holes:
         d.rectangle((at(a), py0, at(b), py1), fill=SHADE)
     for q in range(5):
         y = py1 - (py1 - py0) * q // 4
@@ -378,11 +390,12 @@ def _chart(d: ImageDraw.ImageDraw, ld: ImageDraw.ImageDraw, fonts: tuple[Font, F
 
 
 def _disks(d: ImageDraw.ImageDraw, fonts: tuple[Font, Font, Font], box: tuple[int, int, int, int],
-           disks: list[DiskBar]) -> None:
+           disks: list[DiskBar], *, heading: bool = True) -> None:
     _, head, small = fonts
     x0, y0, x1, y1 = box
     d.rounded_rectangle((x0 + 6, y0 + 6, x1 - 6, y1 - 6), 12, fill=PANEL)
-    d.text((x0 + 22, y0 + 16), "Disk usage", font=head, fill=DIM)
+    if heading:
+        d.text((x0 + 22, y0 + 16), "Disk usage", font=head, fill=DIM)
     top, bot = y0 + 56, y1 - 66
     step = (x1 - x0 - 44) / len(disks)
     for n, (name, pct, temp, warn, crit) in enumerate(disks):
@@ -396,26 +409,33 @@ def _disks(d: ImageDraw.ImageDraw, fonts: tuple[Font, Font, Font], box: tuple[in
         d.text((cx, bot + 34), f"{pct:.0f}%", font=small, fill=DIM, anchor="ma")
 
 
-def disk_bars(disks: list[DiskBar], now: float | None = None, tz: tzinfo | None = None) -> bytes | None:
+def disk_bars(disks: list[DiskBar], now: float | None = None, tz: tzinfo | None = None, *,
+              wrap: bool = False) -> bytes | None:
     """The "Disk usage" bars as their own panel, stacked under the System summary; None without disks."""
-    return _bars(disks, now, tz) if disks else None
+    return _bars(disks, now, tz, wrap=wrap) if disks else None
 
 
 @renderbudget.serialized
-def _bars(disks: list[DiskBar], now: float | None, tz: tzinfo | None, *, min_width: int = 0) -> bytes:
+def _bars(disks: list[DiskBar], now: float | None, tz: tzinfo | None, *, min_width: int = 0,
+          wrap: bool = False) -> bytes:
     fonts = _fonts()
-    width = max(min_width, W, disk_width(disks, fonts[2]))
-    if not renderbudget.check("disk_usage", 4 * width * DISK_H + 131072):
+    rows = [disks[start:start + API_DISK_COLUMNS] for start in range(0, len(disks), API_DISK_COLUMNS)] \
+        if wrap else [disks]
+    width = max(min_width, W, *(disk_width(row, fonts[2]) for row in rows))
+    height = DISK_H * len(rows)
+    if not renderbudget.check("disk_usage", 4 * width * height + 131072):
         from .view import placeholder
 
         return placeholder("disk_usage", "Disk usage", width, now, tz)
-    im = Image.new("RGB", (width, DISK_H), BG)
-    _disks(ImageDraw.Draw(im), fonts, (0, 0, width, DISK_H), disks)
+    im = Image.new("RGB", (width, height), BG)
+    drawing = ImageDraw.Draw(im)
+    for i, row in enumerate(rows):
+        _disks(drawing, fonts, (0, i * DISK_H, width, (i + 1) * DISK_H), row, heading=i == 0)
     buf = io.BytesIO()
     im.save(buf, "PNG", optimize=True)
     from .view import Rendered
 
-    return Rendered(buf.getvalue(), lambda width: _bars(disks, now, tz, min_width=width), key="disk_usage",
+    return Rendered(buf.getvalue(), lambda width: _bars(disks, now, tz, min_width=width, wrap=wrap), key="disk_usage",
                     section_title="Disk usage", now=now, tz=tz)
 
 
@@ -480,6 +500,8 @@ def section(samples: list, window: int, now: float | None = None) -> Section:
     from .spark import TREND_WIDTH, bucket_layout, spark
 
     def number(value: float, base: int, sep: str = "") -> str:
+        if not math.isfinite(value):
+            return "-"
         text = flow(value, base, "B/s" if base == 1024 else "bps", sep) if base else f"{value:.0f}%"
         if len(text) <= 9:
             return text
@@ -505,8 +527,8 @@ def section(samples: list, window: int, now: float | None = None) -> Section:
             trend = spark(vals, TREND_WIDTH if base == 0 else card_width, start=now - window, end=now,
                           bucket=None if base == 0 else card_bucket)
             label = name if i <= 2 else f"{heading.split()[0]} {name.lower()}"
-            cards[i] = (FINE, (label, f"**{number(vals[-1][1], base, ' ')}**  {trend}"
-                               if vals else "-"))
+            display = f"**{number(vals[-1][1], base, ' ')}**" if current != "-" else current
+            cards[i] = (FINE, (label, f"{display}  {trend}" if vals else "-"))
             series.append(vals)
             if i <= 2:
                 graph = spark(vals, graph_width, start=now - window, end=now, bucket=graph_bucket)

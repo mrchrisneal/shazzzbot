@@ -5,16 +5,13 @@ import json
 import math
 import re
 import tomllib
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from shazzzbot import schema
-from shazzzbot.helper import formats
+from shazzzbot import migrate, schema
 
 HEADER = "# Available defaults (commented; existing settings are unchanged)"
 PREFIX = "# default "
-TOML_STEPS: dict[int, Callable[[bytes], bytes]] = {}
 
 
 @dataclass(frozen=True)
@@ -31,14 +28,12 @@ class Report:
     errors: tuple[str, ...]
     additions: tuple[Addition, ...]
     candidate: bytes
-    format_change: tuple[int, int] | None = None
+    notes: tuple[str, ...] = ()
 
     def summary(self) -> str:
         lines = ["! " + error for error in self.errors]
-        if self.format_change is not None:
-            previous, current = self.format_change
-            lines.append(f"~ config_format = {previous} -> {current}")
-        lines += ["+ " + addition.path + " = " + addition.value + " (commented)" for addition in self.additions]
+        lines += ["~ " + note + " (read automatically; edit config.toml to match)" for note in self.notes]
+        lines +=["+ " + addition.path + " = " + addition.value + " (commented)" for addition in self.additions]
         return "\n".join(lines) if lines else "Config is current."
 
 
@@ -120,48 +115,22 @@ def _table(section: str, raw: dict, path: str, errors: list[str], additions: lis
             additions.append(Addition(full, _toml(value)))
 
 
-def _text_step(function: Callable[[bytes], bytes]) -> Callable[[dict], dict]:
-    def advance(value: dict) -> dict:
-        candidate = function(value["data"])
-        if not isinstance(candidate, bytes):
-            raise formats.FormatError("configuration format step must return TOML bytes")
-        try:
-            raw = tomllib.loads(candidate.decode("utf-8"))
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-            raise formats.FormatError("configuration format step produced invalid TOML") from None
-        return {"format": raw.get("config_format"), "data": candidate}
-    return advance
-
-
-def upgrade(data: bytes, raw: dict) -> bytes:
-    current = schema.default("config", "config_format")
-    formats.load({"format": current}, "configuration", current, TOML_STEPS)
-    steps = {number: _text_step(function) for number, function in TOML_STEPS.items()}
-    value = formats.load({"format": raw.get("config_format"), "data": data}, "configuration", current, steps)
-    return value["data"]
-
-
 def audit(data: bytes) -> Report:
     try:
         text = data.decode("utf-8")
         raw = tomllib.loads(text)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return Report(("config: invalid TOML",), (), data)
-    previous = raw.get("config_format")
-    data = upgrade(data, raw)
-    text = data.decode("utf-8")
-    raw = tomllib.loads(text)
-    current = raw["config_format"]
-    changed = (previous, current) if previous != current else None
+    raw, notes = migrate.config(raw)
     errors: list[str] = []
     available: list[Addition] = []
     _table("config", raw, "", errors, available)
     known = _catalogue(text)
     additions = tuple(item for item in available if item.line() not in known)
     if errors or not additions:
-        return Report(tuple(errors), additions, data, changed)
+        return Report(tuple(errors), additions, data, tuple(notes))
     newline = "\r\n" if "\r\n" in text else "\n"
     separator = newline if text.endswith("\n") else newline + newline
     candidate = data + (separator + HEADER + newline + newline.join(item.line() for item in additions)
                         + newline).encode("utf-8")
-    return Report((), additions, candidate, changed)
+    return Report((), additions, candidate, tuple(notes))

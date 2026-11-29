@@ -8,8 +8,7 @@ import pytest
 from tools import setup_artifacts as artifacts
 
 
-@pytest.fixture
-def release(tmp_path):
+def make_release(tmp_path):
     path = tmp_path / "release.json"
     value = {"format": 1, "version": "v1.2.3", "revision": "a" * 40, "source_sha256": "b" * 64,
              "helper_sha256": "c" * 64, "image": "ghcr.io/owner/app:v1.2.3@sha256:" + "d" * 64,
@@ -18,12 +17,26 @@ def release(tmp_path):
     return path, value
 
 
+@pytest.fixture
+def release(tmp_path):
+    return make_release(tmp_path)
+
+
 def test_release_digests_and_version_are_validated(release):
     path, value = release
     assert artifacts.release(path, "v1.2.3") == value
     for tag in ("v1.2.4", "1.2.3"):
         with pytest.raises(ValueError, match="version mismatch"):
             artifacts.release(path, tag)
+
+
+def test_release_bytes_are_bounded_and_use_the_captured_document(release):
+    path, value = release
+    raw = path.read_bytes()
+    path.write_bytes(b"replaced after capture")
+    assert artifacts.release_bytes(raw, "v1.2.3") == value
+    with pytest.raises(ValueError, match="size limit"):
+        artifacts.release_bytes(b" " * 65537, "v1.2.3")
 
 
 @pytest.mark.parametrize("field,bad", [("revision", "bad"), ("revision", 123), ("source_sha256", "G" * 64),

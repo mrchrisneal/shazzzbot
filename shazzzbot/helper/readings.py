@@ -16,11 +16,15 @@ from .platforms.tasks import Collector
 log = logging.getLogger(__name__)
 
 
-def _worker(paths: Mapping[str, Path], cap: int, incoming: int, outgoing: int) -> None:
+def _worker(paths: Mapping[str, Path], cap: int, incoming: int, outgoing: int, smart: bool = True) -> None:
     os.close(incoming)
     with contextlib.suppress(BrokenPipeError), os.fdopen(outgoing, "wb") as stream:
         try:
-            data = canonical({"tasks": Collector(paths, strict=True).collect()})
+            tasks = Collector(paths, strict=True, smart=smart).collect()
+            data = canonical({"tasks": tasks})
+            if len(data) > cap and tasks.pop("smart_flags", None) is not None:
+                log.debug("SMART flags dropped from tasks: output limit")
+                data = canonical({"tasks": tasks})
             if len(data) > cap:
                 raise ValueError("tasks output limit exceeded")
         except Exception as error:
@@ -36,11 +40,11 @@ async def _read(reader: asyncio.StreamReader, cap: int) -> bytes:
         return error.partial
 
 
-async def gather(paths: Mapping[str, Path], timeout: float, cap: int) -> dict[str, Any]:
+async def gather(paths: Mapping[str, Path], timeout: float, cap: int, smart: bool = True) -> dict[str, Any]:
     incoming, outgoing = os.pipe()
     with os.fdopen(incoming, "rb", buffering=0) as source, os.fdopen(outgoing, "wb", buffering=0) as sink:
-        child = multiprocessing.get_context("fork").Process(target=_worker, args=(paths, cap, incoming, outgoing),
-                                                           daemon=True)
+        child = multiprocessing.get_context("fork").Process(
+            target=_worker, args=(paths, cap, incoming, outgoing, smart), daemon=True)
         transport = None
         try:
             child.start()

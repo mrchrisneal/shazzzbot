@@ -115,10 +115,11 @@ def permissions(guild: dict, member: dict, roles: list[dict], channel: dict, use
     return (base & ~int(own.get("deny", 0))) | int(own.get("allow", 0))
 
 
-async def ready(http: Any, path: str) -> list[dict[str, str]]:
-    from . import config, health
+async def ready(http: Any, path: str, *, trial: bool = False) -> list[dict[str, str]]:
+    from . import config, health, upgradegate
     cfg = config.load(path)
-    if not health.ok():
+    if ((trial and not upgradegate.from_environment().generation)
+            or not (health.ok(trial=True) if trial else health.ok())):
         raise DiscoverError("main loop is not healthy")
     guild_id = snowflake(str(cfg.guild_id))
     try:
@@ -139,24 +140,31 @@ async def ready(http: Any, path: str) -> list[dict[str, str]]:
                 raise DiscoverError("configured channel lacks required bot permissions")
     except (KeyError, ValueError, TypeError) as error:
         raise DiscoverError("invalid Discord readiness response") from error
-    return [{"result": "ready"}]
+    return [{"result": "trial-ready" if trial else "ready"}]
 
 
-async def ready_relay(http: Any) -> list[dict[str, str]]:
-    from . import relay
+async def ready_relay(http: Any, *, trial: bool = False) -> list[dict[str, str]]:
+    from . import health, relay, upgradegate
+    generation = upgradegate.from_environment().generation
+    if (trial and not generation) or (generation and not health.ok(trial=trial)):
+        raise DiscoverError("relay loop is not healthy")
     folder = Path(os.environ.get("RELAY_DIR", "/data"))
     node = relay.Relay(f"https://127.0.0.1:{relay.PORT}",
                        (folder / "api.key").read_text().strip(), relay.fingerprint(str(folder / "cert.pem")))
     level, _, _, _ = await relay.ping(http, node)
     if level != relay.FINE:
         raise DiscoverError("relay ping failed")
-    return [{"result": "ready"}]
+    return [{"result": "trial-ready" if trial else "ready"}]
 
 
 async def run(argv: Sequence[str], token: str) -> list[dict[str, str]]:
     async with aiohttp.ClientSession(headers=headers(token), timeout=TIMEOUT) as http:
         if list(argv) == ["ready-relay"]:
             return await ready_relay(http)
+        if list(argv) == ["ready-relay-trial"]:
+            return await ready_relay(http, trial=True)
+        if len(argv) == 2 and argv[0] == "ready-trial":
+            return await asyncio.wait_for(ready(http, argv[1], trial=True), REQUEST_SECONDS)
         if len(argv) == 2 and argv[0] == "ready":
             return await asyncio.wait_for(ready(http, argv[1]), REQUEST_SECONDS)
         if list(argv) == ["guilds"]:
@@ -172,10 +180,22 @@ async def run(argv: Sequence[str], token: str) -> list[dict[str, str]]:
     raise DiscoverError("usage: discover guilds | channels GUILD_ID | roles GUILD_ID | owner GUILD_ID | icon PNG_PATH")
 
 
+def ready_api() -> int:
+    from . import health
+
+    if health.api_admitted():
+        print('{"result": "api-ready"}')
+        return 0
+    print("Unraid API admission is unavailable", file=sys.stderr)
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["ready-api"]:
+        return ready_api()
     token = os.environ.get("DISCORD_TOKEN", "")
-    if not token and args != ["ready-relay"]:
+    if not token and args not in (["ready-relay"], ["ready-relay-trial"]):
         print("DISCORD_TOKEN is not set", file=sys.stderr)
         return 2
     try:

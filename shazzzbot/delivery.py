@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
 import logging
 import math
 import time
@@ -183,17 +184,61 @@ def schedule(bot: Bot, now: float, uploaded: Message | None = None) -> dict[int,
     return {channel: sorted(times)[:2] for channel, times in out.items()}
 
 
-def due(bot: Bot, message: Message, force: bool) -> bool:
+def blocker(bot: Bot, message: Message, force: bool) -> str | None:
     selected = keys(bot, message)
     wants = bool(selected) if message.expected is not None else bot._wants_images(message)
     if not wants or not selected and bool(message.image_keys):
-        return message.image_keys != ()
+        return "nothing" if message.image_keys == () else None
     message.image_wanted |= force or selected != message.image_keys
     retry_at = max(message.retry_at, message.owner.retry_at if message.owner else 0)
-    return time.time() >= max(bot._image_retry, retry_at) \
-        and time.monotonic() - bot._upload_at >= bot._image_spacing \
-        and (force or message.image_wanted or message.message_id is None
-             or message.image_slot != bot._slot(message.image_every))
+    if time.time() < max(bot._image_retry, retry_at):
+        return "retry"
+    if time.monotonic() - bot._upload_at < bot._image_spacing:
+        return "spacing"
+    if not (force or message.image_wanted or message.message_id is None
+            or message.image_slot != bot._slot(message.image_every)):
+        return "cadence"
+    return None
+
+
+def due(bot: Bot, message: Message, force: bool) -> bool:
+    return blocker(bot, message, force) is None
+
+
+def deferred(bot: Bot, message: Message, gate: str, eligible: float | None = None) -> None:
+    if message.gate == gate:
+        return
+    message.gate = gate
+    now = time.time()
+    if gate == "retry":
+        eligible = max(bot._image_retry, message.retry_at, message.owner.retry_at if message.owner else 0)
+    elif gate == "spacing":
+        eligible = now + bot._upload_at + bot._image_spacing - time.monotonic()
+    elif gate == "cadence":
+        eligible = bot._boundary(now, message.image_every)
+    elif gate == "queue":
+        eligible = message_schedule(bot, now).get(identity(message), [math.inf])[0]
+    if eligible is not None and math.isfinite(eligible):
+        log.debug("image upload deferred: channel=%d message=%s gate=%s wait=%.0fs eligible=%.3f",
+                  message.channel_id, message.message_id, gate, max(0, eligible - now), eligible)
+    else:
+        log.debug("image upload deferred: channel=%d message=%s gate=%s eligible=unknown",
+                  message.channel_id, message.message_id, gate)
+
+
+def state_unreadable(error: OSError) -> None:
+    log.warning("state file unreadable (%s); messages and upload pacing start fresh",
+                errno.errorcode.get(error.errno or 0, type(error).__name__))
+
+
+def restored(bot: Bot) -> None:
+    now = time.time()
+    age = "none" if bot._upload_wall is None else f"{max(0, now - bot._upload_wall):.0f}s"
+    buckets = bot.rate_budget.buckets
+    slowest = max(buckets.values(), key=lambda bucket: bucket.at(now), default=None)
+    remaining = "none" if slowest is None else f"{slowest.remaining}/{slowest.limit}"
+    log.info("image delivery restored: upload_age=%s spacing=%.0fs retry=%.0fs buckets=%d slowest=%s",
+             age, bot._image_spacing, max(0, bot._image_retry - now), len(buckets), remaining)
 
 
 def next_upload(bot: Bot) -> Message | None:
@@ -242,7 +287,10 @@ def limited(bot: Bot, board: Message, delay: float, first: bool, uploading: bool
         board.owner.retry_at = max(board.owner.retry_at, board.retry_at)
     if uploading:
         bot._image_retry = max(bot._image_retry, board.retry_at)
-        bot._image_spacing = bounded_spacing(max(bot._image_spacing * (2 if first else 1), config.IMAGE_FLOOR + delay))
+        before = bot._image_spacing
+        after = bounded_spacing(max(before * (2 if first else 1), config.IMAGE_FLOOR + delay))
+        bot._image_spacing = after
+        bot.rate_budget.events.spacing(before, bot.rate_budget.observed_spacing(after))
     try:
         bot._save_state()
     except OSError:
@@ -269,10 +317,14 @@ async def transmit(bot: Bot, board: Message, send, embeds: list[discord.Embed], 
             with Watch(lambda delay, first: limited(bot, board, delay, first, False, body=True)):
                 msg = await asyncio.wait_for(
                     send(embeds=payload, **attachments(board, payload)), upload_wait)
+        except TimeoutError:
+            bot.rate_budget.events.outcome("timeout")
+            raise
         except discord.HTTPException as e:
             if e.status == 429:
                 bot.rate_budget.observe(e.response, "PATCH" if edit else "POST",
                                         f"/channels/{board.channel_id}/messages/{board.message_id}")
+                bot.rate_budget.events.outcome("http-failure")
                 limited(bot, board, retry_delay(e), False, False)
             raise
         board.embeds = payload
@@ -290,6 +342,7 @@ async def transmit(bot: Bot, board: Message, send, embeds: list[discord.Embed], 
         with watch:
             msg = await asyncio.wait_for(send(embeds=payload, files=files, **extra), image_wait)
     except TimeoutError:
+        bot.rate_budget.events.outcome("timeout")
         board.image_wanted, board.image_slot = True, None
         board.image_uncertain = edit
         board.retry_at = max(board.retry_at, bot.rate_budget.next(route(board), time.time(), bool(files)))
@@ -304,6 +357,7 @@ async def transmit(bot: Bot, board: Message, send, embeds: list[discord.Embed], 
         board.image_slot = None
         bot.rate_budget.observe(e.response, "PATCH" if edit else "POST",
                                 f"/channels/{board.channel_id}/messages/{board.message_id}", bool(files))
+        bot.rate_budget.events.outcome("http-failure")
         delay = retry_delay(e)
         limited(bot, board, delay, not watch.seen, bool(files))
         if board.msg is not None:
@@ -313,9 +367,13 @@ async def transmit(bot: Bot, board: Message, send, embeds: list[discord.Embed], 
     remember(board, payload)
     board.image_keys, board.image_wanted = keys, False
     board.image_uncertain = False
+    board.gate = None
     board.image_slot = bot._slot(board.image_every)
     if files:
-        bot._image_spacing = recovered_spacing(bot._image_spacing)
+        before = bot._image_spacing
+        after = recovered_spacing(before)
+        bot._image_spacing = after
+        bot.rate_budget.events.spacing(before, bot.rate_budget.observed_spacing(after))
         wall, now = time.time(), time.monotonic()
         bot._upload_wall = math.ceil(wall / TICK) * TICK
         bot._upload_at = now + bot._upload_wall - wall

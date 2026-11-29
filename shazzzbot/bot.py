@@ -1,14 +1,17 @@
 """Discord client: one self-updating status message plus permissioned slash commands."""
 import asyncio
 import collections
+import errno
 import io
 import json
 import logging
 import math
 import os
 import time
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -18,46 +21,60 @@ import discord
 from discord.ext import tasks
 
 from . import (
-    SOURCE_URL,
     __version__,
     apphistory,
     board_delivery,
     boards,
-    chartgen,
     charts,
+    cleanup,
+    collectors,
+    commands,
     config,
+    configstate,
     delivery,
     discordauth,
     discordlog,
+    events,
     forges,
     health,
     helperclient,
+    hostsource,
+    jobs,
     logsetup,
+    looplag,
+    maintenance,
+    netcmd,
     netdata,
     panel,
     panelwork,
+    paritycmd,
     perms,
+    power,
     prep,
-    ratecmd,
+    previewlog,
+    rateevents,
     relay,
     releases,
     renderbudget,
-    restarts,
     services,
+    speedtest,
     sysimage,
+    tasknotify,
     tasktimes,
     unraid,
+    upgradegate,
     ups,
     view,
 )
 from .boards import Board, Message
 from .docker import Container, Docker, Engine, Inventory
-from .glyphs import GREEN
 from .helper import formats
 from .helper.constants import version_number
 from .host import Host, Snapshot
+from .outbox import Outbox
 
 log = logging.getLogger("shazzzbot")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 ENGINE_EVERY = 300.0
 SERVICES_EVERY = 60.0
 RELEASE_EVERY = 6 * 3600.0
@@ -68,6 +85,15 @@ IMAGE_WAIT = 150.0  # an upload 429 asks for 20-140s; cutting the retry short wa
 FIRST_CHECK_WAIT = 60.0  # above three 8s URL stages plus relay calls, so a slow first check still lands
 EMBED_LIMIT = 6000  # Discord's cap on all embed text in one message
 NOTE_ROOM = 300  # room left for the note that names the sections a reply leaves out
+Gate = Callable[[], Awaitable[bool]]
+
+
+def failure(e: BaseException) -> str:
+    """Class name plus errno or HTTP status; never the message, which can carry URLs and addresses."""
+    code = getattr(e, "status", None)
+    if isinstance(e, OSError) and e.errno:
+        code = errno.errorcode.get(e.errno, e.errno)
+    return f"{type(e).__name__} {code}" if code else type(e).__name__
 
 
 @dataclass
@@ -107,26 +133,36 @@ class Node:
         return text
 
 
-def newer(tag: str, current: str) -> bool:
-    """True when release tag `tag` (v1.2.3) is a higher version than `current`."""
-    try:
-        return version_number(tag) > version_number(current)
-    except ValueError:
-        return False
-
 class Bot(discord.Bot):
-    def __init__(self, cfg: config.Config):
-        super().__init__(intents=discord.Intents(guilds=True), debug_guilds=[cfg.guild_id])
+    def __init__(self, cfg: config.Config, settings: configstate.State | None = None, *,
+                 upgrade: upgradegate.Gate | None = None):
+        super().__init__(intents=discord.Intents(guilds=True), debug_guilds=[cfg.guild_id],
+                         allowed_mentions=discord.AllowedMentions.none())
         self.rate_budget = discordlog.install(self.http, self._save_state, lambda cid: discordauth.notify(self, cid))
         self.cfg = cfg
+        self.upgrade = upgrade or upgradegate.Gate()
+        self.runs = collectors.Runs(cfg.collectors_disabled)
+        self.command_counts: collections.Counter[str] = collections.Counter()
+        self.collector_why: dict[str, list[str]] = {}
+        self.settings = settings if settings is not None else configstate.State("")
+        self.perms_path = str(Path(cfg.state_file).with_name("perms.json"))
+        self.perm_groups = perms.load(self.perms_path, cfg.guild_id)
+        self.perms_lock = asyncio.Lock()
+        self.perms_revision = 0
+        self.floors: dict[str, str | None] = {}
+        self.permission_options: dict[str, dict[str, int]] = {}
         self.tz = ZoneInfo(cfg.timezone)
-        if cfg.green_ok:
-            panel.use_ok_glyph(GREEN)
-        self.host = Host(cfg.host_root)
+        api_mode = cfg.host_source == "api"
+        self.host = None if api_mode else Host(cfg.host_root)
+        self.api_source: hostsource.ApiSource | None = None
         self.http_session: aiohttp.ClientSession | None = None
         self.docker: Docker | None = None
         self.containers: list[Container] = []
         self._channels_checked = False
+        self._audit_wrong_guild_warned = False
+        self.commands_synced = asyncio.Event()
+        self.activation_failed = False
+        self.cleanup = cleanup.Cleanup(self)
         self._inventory = Inventory()
         self.engine: Engine | None = None
         self._engine_at = -ENGINE_EVERY
@@ -138,16 +174,26 @@ class Bot(discord.Bot):
         self.latest_release: str | None = None
         self.svc_results: list[services.Result] = []
         self.exposed: list[tuple[str, int]] | None = None
-        self.nodes: list[tuple[int, float | None, str]] | None = None if cfg.relays else []  # None: not pinged yet
+        self.nodes: list[tuple[int, float | None, str]] | None = (
+            None if cfg.relays and self.runs.on("services") else [])  # None: not pinged yet
         self.node_versions: dict[str, str | None] = {}
         self.helper_node: Node | None = None
         self._helper_error: str | None = None
+        self._ups_shutdown_error: str | None = None
+        self._vms_error: str | None = None
+        self.vms: dict[str, list[str]] | None = None
+        self.speedtest = speedtest.Poller()
         self._svc_at = -SERVICES_EVERY
         self._svc_task: asyncio.Task | None = None
         self.array: unraid.Array | None = None
         state = self._load_state()
         self.rate_budget.restore(state["rate_budget"])
         self._task_times: dict[str, tasktimes.Record] = state["task_times"]
+        self.maintenance: maintenance.Mode | None = state["maintenance"]
+        self.maintenance_lock = asyncio.Lock()
+        self.net_hosts: list[str] = state["net_hosts"]
+        self.parity_log = paritycmd.Live(self, state["parity_log"])
+        self.maintenance_notices = Outbox("Maintenance")
         self.boards = [Board(o.channel, render={**cfg.render, **o.render}, sections=o.sections,
                              image_every=o.image_every if o.image_every is not None else cfg.image_every,
                              edit_every=o.edit_every if o.edit_every is not None else cfg.edit_every)
@@ -166,18 +212,27 @@ class Bot(discord.Bot):
                 message.edit_slot = delivery.edit_slot(self, message)
         self.window = min(charts.parse_span(state.get("window", "")) or charts.DEFAULT_WINDOW,
                           cfg.history_days * charts.DAY)
+        history_name = "history-api.db" if api_mode else "history.db"
         # Path comes from the operator's config, not from a Discord user or the network. reviewed 2026-11
         # bearer:disable python_lang_path_traversal
-        self.history = charts.History(os.path.join(os.path.dirname(cfg.state_file) or ".", "history.db"),
+        self.history = charts.History(os.path.join(os.path.dirname(cfg.state_file) or ".", history_name),
                                       cfg.history_days * charts.DAY)
         self._snap: Snapshot | None = None
-        self._ups = ups.Reading() if cfg.ups else None
-        self.forges = [forges.Monitor(settings, i) for i, settings in enumerate(cfg.forges)]
+        self._ups = ups.Reading() if cfg.ups and self.runs.on("ups") else None
+        self.events = events.Feed(cfg.events_shown, (*previewlog.secrets_of(cfg), cfg.token, cfg.jellyfin_key,
+            cfg.speedtest_key, cfg.speedtest_run_key, *(r.key for r in cfg.relays),
+            *(os.environ.get(f.token_env, "") for f in cfg.forges),
+            os.environ.get(cfg.helper.key_env, "") if cfg.helper else ""))
+        self.power = power.Watch()
+        self.tasks_watch = tasknotify.Watch()
+        self.forges = [forges.Monitor(settings, i) for i, settings in enumerate(cfg.forges)] \
+            if self.runs.on("forges") else []
         self.sample_loop.change_interval(seconds=cfg.interval)
+        apps_name = "apps-api.json" if api_mode else "apps.json"
         # Fixed filename under the operator-configured state directory, never an app name. reviewed 2026-11
         # bearer:disable python_lang_path_traversal
         self.app_history = apphistory.AppHistory(int(cast(float, self.sample_loop.seconds)),
-                                                  os.path.join(os.path.dirname(cfg.state_file) or ".", "apps.json"),
+                                                  os.path.join(os.path.dirname(cfg.state_file) or ".", apps_name),
                                                   self.window)
         self._primed = False
         self._upload_at = -math.inf
@@ -186,6 +241,7 @@ class Bot(discord.Bot):
             self._upload_at = time.monotonic() - (time.time() - self._upload_wall)
         self._image_spacing = state["image_spacing"]
         self._image_retry = state["image_retry"]
+        delivery.restored(self)
         self._tick: int | None = None
         self._delivery_started = False
         self._system: list[sysimage.Row] = []
@@ -220,13 +276,17 @@ class Bot(discord.Bot):
         try:
             with open(self.cfg.state_file) as f:
                 state = formats.load(json.load(f), "bot state", 1)
-        except OSError:
+        except FileNotFoundError:
+            log.info("no state file; first start")
             state = {}
+        except OSError as error:
+            delivery.state_unreadable(error)
+            state = {"maintenance": maintenance.UNREADABLE_STATE}
         except formats.FormatError:
             raise
         except (TypeError, ValueError):
             log.warning("state file is invalid; Discord rate budget starts fresh")
-            state = {}
+            state = {"maintenance": maintenance.UNREADABLE_STATE}
         got = state.get("messages")
         messages = {int(k): ids for k, v in got.items() if k.isdigit() and (ids := boards.restore_ids(v))} \
             if isinstance(got, dict) else {}
@@ -245,7 +305,9 @@ class Bot(discord.Bot):
                 "upload_at": upload if math.isfinite(upload) else None,
                 "image_spacing": delivery.bounded_spacing(number("image_spacing", config.IMAGE_FLOOR)),
                 "image_retry": retry,
-                "task_times": tasktimes.restore(state.get("task_times"))}
+                "task_times": tasktimes.restore(state.get("task_times")),
+                "maintenance": maintenance.restore(state.get("maintenance"), time.time()),
+                "net_hosts": netcmd.restore(state.get("net_hosts")), "parity_log": state.get("parity_log")}
 
     # Path comes from the operator's config, not from a Discord user or the network. reviewed 2026-11
     # bearer:disable python_lang_path_traversal
@@ -257,128 +319,185 @@ class Bot(discord.Bot):
             json.dump(formats.dump({"messages": boards.message_state(self.boards),
                        "window": charts.span(self.window), "upload_at": self._upload_wall,
                        "task_times": self._task_times,
+                       **({"maintenance": maintenance.dump(self.maintenance)} if self.maintenance else {}),
+                       **({"net_hosts": self.net_hosts} if self.net_hosts else {}),
+                       **({"parity_log": self.parity_log.dump()} if self.parity_log.record else {}),
                        **({"rate_budget": budget} if (budget := self.rate_budget.dump()) is not None else {}),
                        **({"image_spacing": spacing, "image_retry": self._image_retry}
                           if spacing > config.IMAGE_FLOOR or self._image_retry else {})}, 1), f)
         os.replace(tmp, self.cfg.state_file)
 
-    def served_channels(self) -> set[int]:
-        return {b.channel_id for b in self.boards} | {c for c in (self.cfg.commands_channel_id,) if c}
+    def maintenance_mark(self) -> str:
+        return "During maintenance: " if maintenance.active(self.maintenance, time.time()) else ""
+
+    def command_channels(self) -> set[int]:
+        return {channel} if (channel := self.cfg.commands_channel_id) else {board.channel_id for board in self.boards}
 
     def channels_text(self) -> str:
-        return ", ".join(f"<#{c}>" for c in sorted(self.served_channels())[:20])
+        return ", ".join(f"<#{c}>" for c in sorted(self.command_channels())[:20])
+
+    def rate_channel(self, channel_id: int | None) -> str:
+        if channel_id == self.cfg.audit_channel_id and channel_id:
+            return "audit"
+        for n, board in enumerate(self.boards, 1):
+            if board.channel_id == channel_id:
+                return f"o{n}" if n <= 999 else "other"
+        return "commands" if channel_id in self.command_channels() else "other"
+
+    async def invoke_application_command(self, ctx: discord.ApplicationContext) -> None:
+        qualified = ctx.command.qualified_name if ctx.command else None
+        if qualified:
+            self.command_counts[qualified.split()[0]] += 1
+        key = rateevents.command(ctx.interaction.data, self.floors, qualified)
+        with rateevents.scope(self.rate_budget.events, "command", self.rate_channel(ctx.interaction.channel_id),
+                              command=key):
+            await super().invoke_application_command(ctx)
 
     async def process_application_commands(
             self, interaction: discord.Interaction, auto_sync: bool | None = None) -> None:
-        """Route commands and autocomplete only to this bot's output channels and optional commands channel."""
-        if interaction.guild_id != self.cfg.guild_id:
-            return
-        if interaction.channel_id in self.served_channels():
-            await super().process_application_commands(interaction, auto_sync)
+        """Route commands and autocomplete only to the configured command channels."""
+        if not self.upgrade.active or interaction.guild_id != self.cfg.guild_id:
             return
         kind = getattr(interaction, "type", None)
+        in_channel = interaction.channel_id in self.command_channels()
+        if in_channel and kind != discord.InteractionType.auto_complete:
+            await super().process_application_commands(interaction, auto_sync)
+            return
+        key = rateevents.command(interaction.data, self.floors)
+        if in_channel and commands.can_autocomplete(self, interaction, key):
+            await super().process_application_commands(interaction, auto_sync)
+            return
         try:
-            if kind == discord.InteractionType.auto_complete:
-                await interaction.response.send_autocomplete_result(choices=[])
-            elif kind == discord.InteractionType.application_command:
-                await interaction.response.send_message(
-                    f"Use this bot's commands in {self.channels_text()}.", ephemeral=True)
+            with rateevents.scope(self.rate_budget.events, "command", self.rate_channel(interaction.channel_id),
+                                  command=key):
+                if kind == discord.InteractionType.auto_complete:
+                    await interaction.response.send_autocomplete_result(choices=[])
+                elif kind == discord.InteractionType.application_command:
+                    commands.log_refusal("routing", "outside channels", "command refused: outside the command channels")
+                    await interaction.response.send_message(
+                        f"Use this bot's commands in {self.channels_text()}.", ephemeral=True)
         except (discord.HTTPException, discordauth.Blocked) as e:
-            log.warning("could not answer a command outside the bot's channels: %s", e)
-
-    async def check_command_channels(self) -> None:
-        """Warn when the app-level command setting lets members run commands where the bot never answers.
-        Discord administrators and per-command overrides bypass this setting."""
-        app_id = self.application_id
-        if not app_id:
-            return
-        try:
-            entries = await asyncio.wait_for(self.http.get_guild_application_command_permissions(
-                app_id, self.cfg.guild_id), 10)
-        except discord.NotFound:
-            entries = []
-        except (discord.HTTPException, discordauth.Blocked, TimeoutError, aiohttp.ClientError, OSError) as e:
-            log.warning("could not read command permissions: %s", e)
-            return
-        app = next((e for e in entries if int(e["id"]) == app_id), None)
-        rules = {int(r["id"]): r["permission"] for r in (app["permissions"] if app else []) if r["type"] == 3}
-        allowed = {c for c, ok in rules.items() if ok}
-        if rules.get(self.cfg.guild_id - 1) is False and allowed and allowed <= self.served_channels():
-            return
-        text = ("This bot's commands can be used in channels where it never answers. In Server Settings > "
-                "Integrations > this app > Channels, deny All Channels and allow only "
-                f"{self.channels_text()}.")
-        log.warning("%s", text)
-        ch = self.audit_channel()
-        if ch is None:
-            return
-        try:
-            await asyncio.wait_for(ch.send(text, allowed_mentions=discord.AllowedMentions.none()), 10)
-        except (discord.HTTPException, discordauth.Blocked, TimeoutError, aiohttp.ClientError, OSError) as e:
-            log.warning("could not post the command channel warning: %s", e)
+            log.warning("could not answer a command outside the bot's channels: %s", failure(e))
 
     async def start(self, token: str, *, reconnect: bool = True) -> None:
         """Sampling starts before login, so the history keeps filling while Discord is down or rate limited."""
-        self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
-        if self.cfg.docker_proxy:
-            self.docker = Docker(self.cfg.docker_proxy, self.http_session)
-        self.sample_loop.start()
-        from . import preview  # the preview imports this module
-        await preview.start(self)
-        await super().start(token, reconnect=reconnect)
+        try:
+            if self.upgrade.committed():
+                self.upgrade.active = True
+                await panelwork.start_workers(self)
+            else:
+                self.upgrade.start(self._admit_trial, self._activation_failed)
+            await super().start(token, reconnect=reconnect)
+        except (Exception, asyncio.CancelledError):
+            await self.upgrade.close()
+            await looplag.stop()
+            if self.api_source is not None:
+                self.sample_loop.cancel()
+                await self.api_source.close()
+            raise
+
+    def _trial_heartbeat(self) -> bool:
+        if not self.is_ready():
+            return False
+        health.beat(self.cfg.interval, trial=True)
+        return True
+
+    async def _admit_trial(self) -> None:
+        await self.upgrade.wait(self._trial_heartbeat)
+        await panelwork.start_workers(self)
+        self.upgrade.active = True
+        if "connect" in self.upgrade.deferred:
+            await self.on_connect()
+        if "ready" in self.upgrade.deferred and self.is_ready():
+            await self.on_ready()
+        self.upgrade.deferred.clear()
+
+    async def _activation_failed(self, error: Exception) -> None:
+        if self.activation_failed:
+            return
+        log.error("Data generation activation failed (%s); stopping so the container restarts", type(error).__name__)
+        self.activation_failed = True
+        await self.close()
+
+    def _startup_complete(self) -> bool:
+        return not self.upgrade.generation or (not self.activation_failed and self.upgrade.ready
+                                               and self.commands_synced.is_set())
+
+    async def on_connect(self) -> None:
+        if self.upgrade.defer("connect"):
+            return
+        if await panelwork.startup_step(self, super().on_connect()):
+            self.commands_synced.set()
 
     async def on_ready(self) -> None:
-        log.info("logged in as %s", self.user)
-        for g in self.guilds:
-            if g.id != self.cfg.guild_id:
-                log.warning("leaving unexpected guild %s", g.id)
-                await g.leave()
-        if not self.panel_loop.is_running():
-            self.panel_loop.start()
-        if not self._channels_checked:
-            self._channels_checked = True
-            await self.check_command_channels()
+        if self.upgrade.defer("ready"):
+            return
+        await panelwork.startup_step(self, panelwork.start_ready_workers(self))
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        if guild.id != self.cfg.guild_id:
+        if self.upgrade.active and guild.id != self.cfg.guild_id:
             await guild.leave()
 
     async def on_application_command_error(self, ctx: discord.ApplicationContext,
                                            exception: discord.DiscordException) -> None:
-        log.error("command %s failed", ctx.command, exc_info=exception)
+        log.error("command %s failed: %s", commands.name(ctx), failure(exception))
         try:
-            await ctx.respond(FAILED, ephemeral=True)
+            await ctx.respond(commands.FAILED, ephemeral=True)
         except discord.HTTPException:
             pass
 
+    async def on_application_command_completion(self, ctx: discord.ApplicationContext) -> None:
+        """Timed from Discord's interaction timestamp, so the figure includes delivery to the bot."""
+        ms = (discord.utils.utcnow() - ctx.interaction.created_at).total_seconds() * 1000
+        log.info("command %s returned in %.0f ms", commands.name(ctx), ms)
+
     async def close(self) -> None:
-        self.sample_loop.cancel()
-        self.panel_loop.cancel()
         try:
-            self._save_state()
-        except OSError:
-            log.warning("could not persist the Discord rate budget on shutdown")
-        for monitor in self.forges:
-            await monitor.close()
-        if self._svc_task:
-            self._svc_task.cancel()
-        if self.http_session:
-            await self.http_session.close()
-        await asyncio.to_thread(self.app_history.close)
-        self.history.close()
-        await super().close()
+            await self.upgrade.close()
+            await looplag.stop()
+            self.sample_loop.cancel()
+            self.panel_loop.cancel()
+            self.cleanup.cancel()
+            if self.api_source is not None:
+                await self.api_source.close()
+            await self.parity_log.close()
+            await asyncio.to_thread(self.events.close)
+            await self.maintenance_notices.close()
+            try:
+                self._save_state()
+            except OSError:
+                log.warning("could not persist the Discord rate budget on shutdown")
+            for monitor in self.forges:
+                await monitor.close()
+            if self._svc_task:
+                self._svc_task.cancel()
+            if self.http_session:
+                await self.http_session.close()
+            await asyncio.to_thread(self.app_history.close)
+            self.history.close()
+        finally:
+            await super().close()
 
     async def sample(self) -> None:
-        """Poll the host and record it. The first poll only sets the baseline that rates are measured from."""
+        """Poll and record the host. File mode uses its first poll to set the rate baseline."""
         await self._poll_docker()
-        if self.cfg.ups:
-            self._ups = await ups.read(self.cfg.ups)
-        snap = await asyncio.to_thread(self.host.poll, {c.id: c.name for c in self.containers})
-        if not self._primed:
-            self._primed = True
+        if self.cfg.ups and self.runs.on("ups"):
+            started = time.monotonic()
+            try:
+                self._ups = await ups.read(self.cfg.ups)
+            except (Exception, asyncio.CancelledError) as error:
+                self.runs.done("ups", started, type(error).__name__)
+                raise
+            self.runs.done("ups", started, ups._failure)
+            self.power.observe(self, self._ups)
+        snap = await panelwork._sample_host(self)
+        if snap is None:
             return
         self._snap = snap
-        self._loads.append(snap.load)
+        if snap.load is None:
+            self._loads.clear()
+        else:
+            self._loads.append(snap.load)
         row = self.history.add(snap)
         self.app_history.add(snap, self.window, row[0])
         await asyncio.to_thread(self.history.store, row)
@@ -388,45 +507,66 @@ class Bot(discord.Bot):
     async def sample_loop(self) -> None:
         try:
             await self.sample()
-            health.beat(self.cfg.interval)
-        except Exception:
-            log.exception("sampling failed")
+            if self._startup_complete():
+                health.beat(self.cfg.interval)
+        except Exception as e:  # noqa: BLE001 -- the loop must survive any error; only the class is logged. reviewed 2026-11
+            detail = failure(e)
+            log.error("sampling failed: %s", detail)
 
     async def _poll_docker(self) -> None:
-        if not self.docker:
+        if not self.docker or not self.runs.on("docker"):
             return
+        started, error = time.monotonic(), None
         try:
-            self.containers = await self.docker.list()
-            self._inventory.success()
-        except (TimeoutError, aiohttp.ClientError) as e:
-            self._inventory.failed = True
-            log.warning("docker list failed: %s", e)
-        if time.monotonic() - self._engine_at > ENGINE_EVERY:
-            self._engine_at = time.monotonic()
             try:
-                self.engine = await self.docker.info()
-            except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-                log.warning("docker info failed: %s", e)
+                self.containers = await self.docker.list()
+                self._inventory.success()
+            except (TimeoutError, aiohttp.ClientError) as e:
+                self._inventory.failed = True
+                error = type(e).__name__
+                logging.getLogger(collectors.LOGGERS["docker"]).warning("docker list failed: %s", failure(e))
+            if time.monotonic() - self._engine_at > ENGINE_EVERY:
+                self._engine_at = time.monotonic()
+                try:
+                    self.engine = await self.docker.info()
+                except (TimeoutError, aiohttp.ClientError, ValueError) as e:
+                    error = type(e).__name__
+                    logging.getLogger(collectors.LOGGERS["docker"]).warning("docker info failed: %s", failure(e))
+        except (Exception, asyncio.CancelledError) as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.runs.done("docker", started, error)
 
-    async def _issues(self, snap: Snapshot, arr: unraid.Array | None, smart: frozenset[str]) -> list[panel.Row]:
+    async def _issues(self, snap: Snapshot, arr: unraid.Array | None, smart: list[str] | None) -> list[panel.Row]:
         """One feed: the local checks, Netdata's alarms, and the service alerts, worst first."""
-        issues = panel.alerts(snap, arr, self.containers, self.cfg.thresholds, smart)
-        if self.http_session:
-            await forges.poll(self.forges, self.http_session, FIRST_CHECK_WAIT)
-        if self.cfg.netdata_url and self.http_session:
+        issues = [] if self.cfg.host_source == "api" else panel.alerts(
+            snap, arr, self.containers if self.runs.on("docker") else [], self.cfg.thresholds, smart)
+        if self.http_session and self.runs.on("forges"):
+            await forges.poll(self.forges, self.http_session, FIRST_CHECK_WAIT, self.runs)
+        if self.cfg.netdata_url and self.http_session and self.runs.on("netdata"):
+            started, error = time.monotonic(), None
             try:
                 issues += await netdata.alarms(self.http_session, self.cfg.netdata_url, self.cfg.netdata_ignore)
             except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-                log.warning("netdata alarms failed: %s", e)
+                error = type(e).__name__
+                logging.getLogger(collectors.LOGGERS["netdata"]).warning("netdata alarms failed: %s", failure(e))
                 issues.append((panel.WARNING, "Netdata unreachable"))
-        if ((self.cfg.services or self.cfg.public_host or self.cfg.relays) and self.http_session
+            except (Exception, asyncio.CancelledError) as exc:
+                error = type(exc).__name__
+                raise
+            finally:
+                self.runs.done("netdata", started, error)
+        if (self.runs.on("services") and (self.cfg.services or self.cfg.public_host or self.cfg.relays)
+                and self.http_session
                 and time.monotonic() - self._svc_at >= SERVICES_EVERY
                 and (self._svc_task is None or self._svc_task.done())):
             self._svc_at = time.monotonic()
             self._svc_task = asyncio.create_task(self._check_services(self.http_session))
             if not self.svc_results and self.exposed is None:  # first run: the first image upload must include it
                 await asyncio.wait({self._svc_task}, timeout=FIRST_CHECK_WAIT)
-        return sorted(issues + services.alerts(self.cfg.services, self.svc_results), key=lambda r: -r[0])
+        return sorted(issues + (services.alerts(self.cfg.services, self.svc_results)
+                                if self.runs.on("services") else []), key=lambda r: -r[0])
 
     @property
     def embed_limit(self) -> int:
@@ -440,6 +580,9 @@ class Bot(discord.Bot):
         sections = await self.collect()
         async with self._lock:
             return self._fit(self.main, sections)
+
+    def _container_jobs(self) -> list[dict[str, str]]:
+        return jobs.container_jobs(self.containers)
 
     async def _read_tasks(self) -> dict | None:
         if self.cfg.helper is None:
@@ -456,28 +599,36 @@ class Bot(discord.Bot):
             data = await helperclient.request(self.cfg.helper, "tasks")
         except helperclient.Error as error:
             message = (str(error) if isinstance(error, helperclient.ProtocolMismatch)
-                       else "helper is unavailable or its tasks could not be read")
+                       else f"helper is unavailable or its tasks could not be read: {error.reason}")
             if message != self._helper_error:
                 log.warning("%s", message)
             self._helper_error = message
             self.helper_node = Node("helper", hostname, version, panel.WARNING, ms, bundle_version, entry_sha256)
             return None
+        if self._helper_error is not None:
+            log.info("helper tasks readable again")
         self._helper_error = None
         self.helper_node = Node("helper", hostname, version, panel.FINE, ms, bundle_version, entry_sha256)
         return data
 
-    async def _read_ups_shutdown(self) -> dict:
-        if self.cfg.helper is None or not self.cfg.ups:
-            return {}
-        try:
-            return await helperclient.request(self.cfg.helper, "ups_shutdown")
-        except helperclient.Error:
-            return {}
-
     async def collect(self, at: float | None = None) -> list[panel.Section]:
         return await panelwork.collect(self, at)
 
+    async def _read_array(self) -> unraid.Array | None:
+        if self.cfg.host_source == "api":
+            return await self.api_source.array() if self.api_source is not None else None
+        return await asyncio.to_thread(unraid.read, self.cfg.emhttp)
+
+    async def _read_vms(self) -> dict[str, list[str]] | None:
+        return await panelwork._read_vms(self)
+
+    async def _read_ups_shutdown(self) -> dict:
+        return await panelwork._read_ups_shutdown(self)
+
     async def _check_services(self, http: aiohttp.ClientSession) -> None:
+        if not self.runs.on("services"):
+            return
+        started, error = time.monotonic(), None
         try:
             started = self._svc_at if self._svc_task is asyncio.current_task() else time.monotonic()
             rs = self.cfg.relays
@@ -497,60 +648,57 @@ class Bot(discord.Bot):
                 by_port = {p: c.name for c in self.containers for p in c.ports}
                 got = await relay.open_ports_any(http, rs, self.cfg.public_host, list(by_port))
                 self.exposed = None if got is None else [(by_port[p], p) for p in got]
-        except Exception:
-            log.exception("service checks failed")
+        except Exception as e:  # noqa: BLE001 -- the loop must survive any error; only the class is logged. reviewed 2026-11
+            detail = failure(e)
+            error = type(e).__name__
+            logging.getLogger(collectors.LOGGERS["services"]).error("service checks failed: %s", detail)
+        else:
+            why = [f"{svc.name}: {result.why or 'not ok'}" for svc, result in zip(self.cfg.services, self.svc_results)
+                   if result.level > panel.FINE]
+            why += [f"relay {i + 1}: {reason.split(' (', 1)[0] or 'not ok'}"
+                    for i, (lv, _, reason) in enumerate(self.nodes or []) if lv > panel.FINE]
+            if self.exposed is None and self.cfg.public_host and self.cfg.relays:
+                why.append("open-port check: no result")
+            if why:
+                error = "failed"
+                self.collector_why["services"] = [panel.clip(panel.plain(line, 200), 80) for line in why]
+        if error != "failed":
+            self.collector_why.pop("services", None)
+        self.runs.done("services", started, error)
 
     async def _check_nodes(self, http: aiohttp.ClientSession) -> None:
         rs = self.cfg.relays
         pinged = await asyncio.gather(*(relay.ping(http, r) for r in rs))
-        for r, (was, _, _), (lv, _, why, _) in zip(
-                rs, self.nodes or [(panel.FINE, None, "")] * len(rs), pinged):
+        for index, ((was, _, _), (lv, _, _, _)) in enumerate(zip(
+                self.nodes or [(panel.FINE, None, "")] * len(rs), pinged), 1):
             if lv != was:
-                log.log(logging.INFO if lv == panel.FINE else logging.ERROR, "relay %s: %s",
-                        urlsplit(r.url).netloc, why or "ok")
+                logging.getLogger(collectors.LOGGERS["services"]).log(
+                    logging.INFO if lv == panel.FINE else logging.ERROR, "relay %d: %s", index,
+                        "ok" if lv == panel.FINE else "certificate mismatch" if lv == panel.CRITICAL else "unreachable")
         self.nodes = [(lv, ms, why) for lv, ms, why, _ in pinged]
         self.node_versions = {r.url: version for r, (_, _, _, version) in zip(rs, pinged)}
 
+    def _node_hostname(self) -> str:
+        if self.cfg.host_source == "api":
+            snapshot = self._snapshot
+            if snapshot is None or not panelwork.render_current(self, snapshot):
+                return "unknown"
+            return snapshot.api_hostname or "unknown"
+        return self.array.name if self.array and self.array.name else "unknown"
+
     def node_inventory(self) -> list[Node]:
-        hostname = self.array.name if self.array and self.array.name else "unknown"
+        hostname = self._node_hostname()
         nodes = [Node("bot", hostname, __version__)]
         nodes.extend(Node(r.url, urlsplit(r.url).hostname or "unknown", self.node_versions.get(r.url))
                      for r in self.cfg.relays)
-        nodes.append(self.helper_node or Node("helper", hostname, None))
+        helper = self.helper_node
+        if helper is not None and self.cfg.host_source == "api":
+            helper = replace(helper, hostname=hostname)
+        nodes.append(helper or Node("helper", hostname, None))
         return nodes
 
     def update_report(self, node: Node) -> str:
-        setting = self.cfg.node_updates.get(node.key, {})
-        hostname = setting.get("hostname", node.hostname).replace("`", "'")[:253]
-        kind = node.key if node.key in {"bot", "helper"} else "relay"
-        label = f"**NODE:** {kind} on `{hostname}`"
-        text = f"{label}\n{node.current_text()}"
-        latest = self.latest_release
-        if latest is None:
-            text += "Latest public release: unavailable."
-        else:
-            label = "Latest known public release" if self._release_error else "Latest public release"
-            text += f"{label}: {discord.utils.escape_markdown(latest[:64])}\n"
-            needed = node.update_needed(latest)
-            text += ("Version comparison unavailable." if needed is None else
-                     "Update available." if needed else
-                     "No newer release in last-known result." if self._release_error else "No update available.")
-        if self._release_checked is not None:
-            stamp = datetime.fromtimestamp(self._release_checked, self.tz).strftime("%Y-%m-%d %I:%M %p %Z")
-            text += f"\nRelease check: {stamp} - {self._release_error or 'ok'}."
-        command = setting.get("command")
-        if command:
-            run_on = setting.get("run_on", hostname)
-            runtime_only = node.key == "helper" and any(word.split("=", 1)[0] == "--update"
-                                                        for word in command.split())
-            text += f"\nRun on `{run_on}`{' (runtime only)' if runtime_only else ''}:\n```\n{command}\n```"
-        else:
-            text += "\nUpdate command not configured (node_updates)."
-        if node.key == "helper":
-            if latest is not None and node.bundle_version is not None and newer(latest, node.bundle_version):
-                text += "\nFull helper bundle update required."
-            text += "\nFull helper bundle: rerun the installer with --upgrade --helper on this host."
-        return text
+        return releases.update_report(self, node)
 
     @tasks.loop(seconds=2)  # cheap when the slot has not changed; keeps edits within 2s of the boundary
     async def panel_loop(self) -> None:
@@ -560,8 +708,9 @@ class Bot(discord.Bot):
             await self._run_due()
             if not self._pending() and (prepared := await prep.ahead(self)) is not None:
                 await self._run_due(prepared)
-        except Exception:
-            log.exception("panel update failed")
+        except Exception as e:  # noqa: BLE001 -- the loop must survive any error; only the class is logged. reviewed 2026-11
+            detail = failure(e)
+            log.error("panel update failed: %s", detail)
 
     def _pending(self) -> bool:
         return any(delivery.edit_due(self, message) and time.time() >= board.retry_at
@@ -601,24 +750,36 @@ class Bot(discord.Bot):
 
     def _wants_images(self, board: Message) -> bool:
         selected = [key for key in (config.SECTIONS if board.sections is None else board.sections)
-                    if key != "forges" or self.forges]
+                    if (key != "forges" or self.forges) and (key != "events" or self.cfg.events_enabled)
+                    and (key != "vms" or self.vms is not None)]
         return bool(self.image_keys(board)) or any(
             (board.mode or board.render.get(key, "image")) == "image" for key in selected)
 
     async def _check_release(self, repo: str) -> None:
         """Cache the latest public release for a few hours; network failures keep the last known result."""
-        if time.monotonic() - self._release_at < self._release_wait or not self.http_session:
+        if not self.runs.on("release") or time.monotonic() - self._release_at < self._release_wait \
+                or not self.http_session:
             return
         self._release_at = time.monotonic()
-        result = await releases.fetch(self.http_session, repo)
+        started = time.monotonic()
+        try:
+            result = await releases.fetch(self.http_session, repo)
+        except (Exception, asyncio.CancelledError) as error:
+            self.runs.done("release", started, type(error).__name__)
+            raise
+        if result.error:
+            self.collector_why["release"] = [result.error]
+        else:
+            self.collector_why.pop("release", None)
+        self.runs.done("release", started, "failed" if result.error else None)
         self._release_at = time.monotonic()
         self._release_checked, self._release_error = time.time(), result.error
         self._release_wait = RELEASE_EVERY if result.error is None else max(RELEASE_RETRY, result.retry_after)
         if result.error:
-            log.debug("release check failed: %s", result.error)
+            logging.getLogger(collectors.LOGGERS["release"]).debug("release check failed: %s", result.error)
         else:
             self.latest_release = result.tag
-            self.update_available = result.tag is not None and newer(result.tag, __version__)
+            self.update_available = result.tag is not None and releases.newer(result.tag, __version__)
 
     async def image_files(self, board: Message | None = None) -> list[discord.File]:
         board = board or self.main
@@ -642,14 +803,14 @@ class Bot(discord.Bot):
             update = snapshot.update_available if snapshot else self.update_available
             wanted = set(delivery.keys(self, board))
             plan = delivery.message_schedule(self, now, board).get(delivery.identity(board)) or [now, now]
-            note = view.footer(plan[0] if board.channel_id else None, tz, update).replace("\n", " | ")
+            note = view.footer_spans(plan[0] if board.channel_id else None, tz, update)
 
             @renderbudget.serialized
             def draw() -> list[tuple[str, bytes]]:
                 out = []
                 for s in (s for s in sections if s.key in wanted):
                     if s.key == "system":
-                        bars = charts.disk_bars(disks, now, tz)
+                        bars = charts.disk_bars(disks, now, tz, wrap=snapshot is not None and snapshot.api)
                         parts = [sysimage.render(system, now, tz, status), *([bars] if bars else [])]
                     elif s.key == "history":
                         parts = [charts.render(samples, window, now, tz, gap=gap)]
@@ -660,11 +821,16 @@ class Bot(discord.Bot):
             return await asyncio.to_thread(draw)
 
     async def refresh(self, force_images: bool = False, images_only: bool = False, scheduled: bool = False,
-                      prepared: prep.Prepared | None = None) -> None:
+                      prepared: prep.Prepared | None = None, gate: Gate | None = None) -> None:
         """Refresh outputs, or only due edits/images when scheduled; a failed output does not stop the others.
-        prepared holds sections and images drawn ahead for this boundary, so the send does not wait on them."""
+        prepared holds sections and images drawn ahead for this boundary, so the send does not wait on them.
+        gate must allow the refresh before it and before each board that waited for its lock."""
+        if prepared and not panelwork.render_current(self, prepared.snapshot):
+            prepared = None
         sections = prepared.sections if prepared else await self.collect()
         snapshot = prepared.snapshot if prepared else self._snapshot
+        if gate and not await gate():
+            return
         held = {}
         waiting = []
         tasks = []
@@ -704,12 +870,15 @@ class Bot(discord.Bot):
                     await board.lock.acquire()
                     held[id(board)] = board
                 try:
+                    if queued and gate and not await gate():
+                        return
                     if queued:
                         async with self._lock:
                             configure(board)
                     await update(board)
-                except Exception:
-                    log.exception("panel update in channel %s failed", board.channel_id)
+                except Exception as e:  # noqa: BLE001 -- the loop must survive any error; only the class is logged. reviewed 2026-11
+                    detail = failure(e)
+                    log.error("panel update in channel %s failed: %s", board.channel_id, detail)
                 finally:
                     for key in [key for key in self._drawn if key[0] == board.channel_id]:
                         self._drawn.pop(key)
@@ -751,27 +920,7 @@ class Bot(discord.Bot):
         return [embed for message in self.main.messages for embed in message.embeds]
 
     async def status_reply(self) -> tuple[list[discord.Embed], list[discord.File]]:
-        """Use the first output privately, with embeds instead of images when the upload budget is spent."""
-        sections = self._sections or await self.collect()
-        async with self._lock:
-            board = Board(0, render=self.main.render, sections=self.main.sections,
-                          image_every=self.main.image_every, edit_every=self.main.edit_every)
-            board.snapshot = self._snapshot
-            if self._media_lock.locked() or time.monotonic() - self._upload_at < self._image_spacing \
-                    or time.time() < self._image_retry:
-                board.mode = "embed"
-                return self._fit(board, sections, images=False), []
-            embeds = self._fit(board, sections)
-        files = await self.image_files(board)
-        async with self._lock:
-            if files and (self._media_lock.locked() or time.monotonic() - self._upload_at < self._image_spacing
-                          or time.time() < self._image_retry):
-                board.mode = "embed"
-                return self._fit(board, sections, images=False), []
-            if files:
-                self._upload_at, self._upload_wall = time.monotonic(), time.time()
-                self._save_state()
-            return embeds, files
+        return await panelwork.status_reply(self)
 
     def _due(self, board: Message, force: bool) -> bool:
         """Images every image_every seconds per channel, and at most one upload per IMAGE_FLOOR for the whole bot,
@@ -790,232 +939,54 @@ class Bot(discord.Bot):
 
     async def _send(self, board: Message, send, embeds: list[discord.Embed], files: list[discord.File] | None,
                     keys: tuple[str, ...], edit: bool) -> discord.Message:
-        return await delivery.transmit(self, board, send, embeds, files, keys, edit,
-                                       upload_wait=UPLOAD_WAIT, image_wait=IMAGE_WAIT)
+        sections = tuple(dict.fromkeys(forges.group(k) for k in board.embed_keys
+                                       if forges.group(k) in config.SECTIONS))
+        with rateevents.scope(self.rate_budget.events, "panel-edit" if edit else "panel-post",
+                              self.rate_channel(board.channel_id), packet=min(99, board.position + 1),
+                              sections=sections):
+            return await delivery.transmit(self, board, send, embeds, files, keys, edit,
+                                           upload_wait=UPLOAD_WAIT, image_wait=IMAGE_WAIT)
 
     async def _sweep(self, channel: discord.TextChannel, board: Board) -> None:
         await board_delivery.cleanup(self, channel, board)
 
     def audit_channel(self) -> discord.TextChannel | None:
         ch = self.get_channel(self.cfg.audit_channel_id) if self.cfg.audit_channel_id else None
-        return ch if isinstance(ch, discord.TextChannel) else None
+        if not isinstance(ch, discord.TextChannel):
+            return None
+        if ch.guild.id != self.cfg.guild_id:
+            if not self._audit_wrong_guild_warned:
+                self._audit_wrong_guild_warned = True
+                log.warning("audit channel is outside the configured guild")
+            return None
+        return ch
 
-    async def audit(self, user: discord.User | discord.Member, text: str) -> bool:
+    async def audit(self, user: discord.User | discord.Member | discord.ClientUser, text: str) -> bool:
         """Log and post to the audit channel. False when the post did not land, so callers can fail closed."""
         log.info("audit: %s (%s) %s", user, user.id, text)
         ch = self.audit_channel()
         if ch is None or self.rate_budget.auth.blocked(ch.id):
+            log.warning("audit post skipped: %s", "no audit channel" if ch is None else "channel blocked")
             return False
         try:
-            await ch.send(f"<@{user.id}> {text}", allowed_mentions=discord.AllowedMentions.none())
+            with rateevents.scope(self.rate_budget.events, "audit", "audit"):
+                await ch.send(f"<@{user.id}> {text}", allowed_mentions=discord.AllowedMentions.none())
         except (discord.HTTPException, discordauth.Blocked) as e:
-            log.error("audit post failed: %s", e)
+            log.error("audit post failed: %s", failure(e))
             return False
         return True
 
 
-def can(bot: Bot, ctx: discord.ApplicationContext, tier: str) -> bool:
-    roles = {r.id for r in getattr(ctx.author, "roles", [])}
-    return ctx.guild_id == bot.cfg.guild_id and perms.allowed(bot.cfg.perms, tier, ctx.author.id, roles)
-
-
-async def denied(bot: Bot, ctx: discord.ApplicationContext, tier: str) -> bool:
-    """True, after telling the user, when they may not use this tier."""
-    if can(bot, ctx, tier):
-        return False
-    await ctx.respond("Not allowed.", ephemeral=True)
-    return True
-
-
-class Confirm(discord.ui.View):
-    def __init__(self, user_id: int):
-        super().__init__(timeout=30)
-        self.user_id = user_id
-        self.ok: bool | None = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user is not None and interaction.user.id == self.user_id:
-            return True
-        await interaction.response.send_message("This prompt is not yours.", ephemeral=True)
-        return False
-
-    async def on_error(self, error: Exception, item: discord.ui.Item, interaction: discord.Interaction) -> None:
-        log.error("button %s failed", getattr(item, "label", item), exc_info=error)
-        self.stop()
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(FAILED, ephemeral=True)
-            else:
-                await interaction.response.send_message(FAILED, ephemeral=True)
-        except discord.HTTPException:
-            pass
-
-    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
-    async def yes(self, _: discord.ui.Button, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Working...", view=None)
-        self.ok = True  # only once the edit landed, so a failed press never counts as consent
-        self.stop()
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def no(self, _: discord.ui.Button, interaction: discord.Interaction) -> None:
-        self.ok = False
-        await interaction.response.edit_message(content="Cancelled.", view=None)
-        self.stop()
-
-
-async def confirm(ctx: discord.ApplicationContext, prompt: str) -> bool:
-    view = Confirm(ctx.author.id)
-    await ctx.respond(prompt, view=view, ephemeral=True)
-    if await view.wait():
-        await ctx.edit(content="Timed out. Nothing changed.", view=None)
-    return bool(view.ok)
-
-
-def images_note(bot: Bot) -> str:
-    plan = bot.schedule(time.time()).get(bot.main.channel_id)
-    if plan and any(message.image_wanted for message in bot.main.messages):
-        return (f" Images follow at {view.clock(plan[0], bot.tz)}." if math.isfinite(plan[0])
-                else " Images wait for the rate budget.")
-    return ""
-
-
-NO_AUDIT = "The audit channel is not set or not reachable, so changes are turned off."
-FAILED = "That did not work. The details are in the bot log."
-
-
-def register(bot: Bot) -> None:
-    blowup_until = -math.inf
-
-    async def container_names(actx: discord.AutocompleteContext) -> list[str]:
-        q = str(actx.value or "").lower()
-        names = [c.name for c in bot.containers if q in c.name.lower()]
-        return [n for n in names if n not in restarts.blocked(bot, [n])][:25]
-
-    panel_cmd = bot.create_group("panel", "Status panel")
-
-    @panel_cmd.command(description="Refresh the status panel now")
-    async def refresh(ctx: discord.ApplicationContext) -> None:
-        if await denied(bot, ctx, "operate"):
-            return
-        await ctx.defer(ephemeral=True)
-        await bot.refresh(force_images=True)
-        await ctx.respond("Refreshed." + images_note(bot), ephemeral=True)
-
-    @bot.slash_command(description="Show the primary output privately")
-    async def status(ctx: discord.ApplicationContext) -> None:
-        if await denied(bot, ctx, "view"):
-            return
-        await ctx.defer(ephemeral=True)
-        embeds, files = await bot.status_reply()
-        await ctx.respond(embeds=embeds, files=files, ephemeral=True)
-        if files:
-            bot._image_spacing = delivery.recovered_spacing(bot._image_spacing)
-            bot._save_state()
-
-    @bot.slash_command(description="Show the version, license, and source code link")
-    async def about(ctx: discord.ApplicationContext) -> None:  # open to all: static, and AGPL wants the source offered
-        await ctx.respond(f"Shazzzbot v{__version__}, licensed AGPL-3.0-or-later. Source: <{SOURCE_URL}>",
-                          ephemeral=True)
-
-    @bot.slash_command(description="Show node versions and the terminal commands to update them")
-    async def update(ctx: discord.ApplicationContext) -> None:
-        if await denied(bot, ctx, "admin"):
-            return
-        await ctx.defer(ephemeral=True)
-        if not await bot.audit(ctx.author, "requested bot update check"):
-            await ctx.respond(NO_AUDIT, ephemeral=True)
-            return
-        await bot._check_release(SOURCE_URL.removeprefix("https://github.com/"))
-        if bot.http_session:
-            await bot._check_nodes(bot.http_session)
-        for node in bot.node_inventory():
-            await ctx.respond(bot.update_report(node), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-    async def spans(actx: discord.AutocompleteContext) -> list[str]:
-        return charts.span_choices(str(actx.value or ""), bot.cfg.history_days * charts.DAY)
-
-    charts_cmd = bot.create_group("charts", "History charts")
-
-    @charts_cmd.command(description="Set the time span the charts cover (5m to 7d)")
-    @discord.option("span", str, description="Like 45m or 6h", autocomplete=spans)
-    async def window(ctx: discord.ApplicationContext, span: str) -> None:
-        if await denied(bot, ctx, "operate"):
-            return
-        seconds = charts.parse_span(span)
-        if seconds is None:
-            await ctx.respond("Use a span from 5m to 7d, like `45m`, `6h` or `3d`.", ephemeral=True)
-            return
-        if bot.audit_channel() is None:
-            await ctx.respond(NO_AUDIT, ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        seconds = min(seconds, bot.cfg.history_days * charts.DAY)
-        bot.window = seconds
-        bot._save_state()
-        await bot.refresh(force_images=True)
-        await ctx.respond(f"Charts now cover the last {charts.span(seconds)}." + images_note(bot), ephemeral=True)
-        await bot.audit(ctx.author, f"set chart window to {charts.span(seconds)}")
-
-    @bot.slash_command(description="Ping the configured owner five times for attention")
-    @discord.option("reason", str, description="Why attention is needed", required=False, default="")
-    async def blowup(ctx: discord.ApplicationContext, reason: str = "") -> None:
-        nonlocal blowup_until
-        if await denied(bot, ctx, "operate"):
-            return
-        target = bot.cfg.blowup_user_id
-        if not target:
-            await ctx.respond("Blowup is not configured.", ephemeral=True)
-            return
-        if bot.audit_channel() is None:
-            await ctx.respond(NO_AUDIT, ephemeral=True)
-            return
-        send = getattr(ctx.channel, "send", None)
-        if send is None:
-            await ctx.respond(FAILED, ephemeral=True)
-            return
-        now = time.monotonic()
-        if now < blowup_until:
-            await ctx.respond(f"Blowup is on cooldown for {math.ceil(blowup_until - now)} seconds.", ephemeral=True)
-            return
-        blowup_until = now + 600
-        await ctx.defer(ephemeral=True)
-        reason = reason[:200]
-        if not await bot.audit(ctx.author, f"requested blowup: {reason}"):
-            await ctx.respond(NO_AUDIT, ephemeral=True)
-            return
-        await ctx.respond("Sending five attention pings.", ephemeral=True)
-        mentions = discord.AllowedMentions(users=[discord.Object(target)], everyone=False, roles=False,
-                                           replied_user=False)
-        text = f"<@{target}> -- {ctx.author.display_name}: {reason}"
-        try:
-            for i in range(5):
-                if i:
-                    await asyncio.sleep(2)
-                await send(text, allowed_mentions=mentions)
-        except (discord.HTTPException, discordauth.Blocked):
-            log.exception("blowup send failed")
-            await ctx.respond(FAILED, ephemeral=True)
-
-    docker_cmd = bot.create_group("docker", "Docker containers")
-
-    @docker_cmd.command(description="Restart a container")
-    @discord.option("container", str, description="Container name", autocomplete=container_names)
-    async def restart(ctx: discord.ApplicationContext, container: str) -> None:
-        await restarts.restart_container(bot, ctx, container)
-
-    restarts.register(bot, docker_cmd)
-    ratecmd.register(bot)
-    chartgen.register(bot)
-
-
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     path = os.environ.get("SHAZZZBOT_CONFIG", "/config/config.toml")
     try:
-        cfg = config.load(path)
+        cfg, settings = configstate.State.load(path)
     except formats.FormatError as e:
         raise SystemExit(f"{path}: {e}") from None
-    logsetup.configure(cfg.log_level, cfg.debug_hours)
-    bot = Bot(cfg)
-    register(bot)
+    logsetup.configure(cfg.log_level, cfg.debug_hours, overrides=cfg.collectors_log_levels)
+    bot = Bot(cfg, settings, upgrade=upgradegate.from_environment())
+    commands.register(bot)
     bot.run(cfg.token)
+    if bot.activation_failed:
+        raise SystemExit(1)

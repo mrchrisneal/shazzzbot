@@ -6,8 +6,33 @@ from pathlib import Path
 
 import pytest
 
+from tools import build_helper
+
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "v1.2.3"
+
+
+def sign_release(root, remote):
+    key = root / "signing-key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                   capture_output=True, check=True, timeout=10)
+    (root / "signers").write_text("shazzzbot-release " + key.with_suffix(".pub").read_text())
+    release = json.loads((root / "release.json").read_bytes())
+    files = {"format": 1, "project": "shazzzbot", "version": TAG, "revision": release["revision"],
+             "image": release["image"], "files": sorted([
+                 {"path": "helper/" + name, "sha256": hashlib.sha256((remote / name).read_bytes()).hexdigest(),
+                  "bytes": (remote / name).stat().st_size}
+                 for name in ("helper.pyz", "helper-unraid.json", "shazzzbot-helper-unraid.py")],
+                 key=lambda row: row["path"])}
+    (remote / "files.json").write_text(json.dumps(files))
+    hashes = {name: hashlib.sha256((remote / name).read_bytes()).hexdigest() for name in (
+        "files.json", "helper.pyz", "helper-unraid.json", "shazzzbot-helper-unraid.py")}
+    hashes.update({"release.json": hashlib.sha256((root / "release.json").read_bytes()).hexdigest(),
+                   "source.tar.gz": release["source_sha256"]})
+    (remote / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in hashes.items()))
+    for name in ("files.json", "SHA256SUMS"):
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", "shazzzbot-release",
+                        str(remote / name)], capture_output=True, check=True, timeout=10)
 
 
 def bundle(tmp_path):
@@ -15,9 +40,11 @@ def bundle(tmp_path):
     stage = tmp_path / "stage"
     remote.mkdir(mode=0o700)
     stage.mkdir(mode=0o700)
-    assets = {"helper.pyz": b"verified archive", "shazzzbot-helper-unraid.py": b"print('fixture')\n"}
-    for name, data in assets.items():
-        (remote / name).write_bytes(data)
+    binary = remote / "helper.pyz"
+    build_helper.build(binary, trust_format=2)
+    entry = remote / "shazzzbot-helper-unraid.py"
+    entry.write_bytes(b"print('fixture')\n")
+    assets = {path.name: path.read_bytes() for path in (binary, entry)}
     platform = {"format": 1, "platform": "unraid", "version": TAG, "revision": "a" * 40,
                 "files": {name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
                           for name, data in assets.items()}}
@@ -27,55 +54,75 @@ def bundle(tmp_path):
                "image": "ghcr.io/example/shazzzbot:v1.2.3@sha256:" + "c" * 64,
                "platforms": {"unraid": hashlib.sha256((remote / "helper-unraid.json").read_bytes()).hexdigest()}}
     (tmp_path / "release.json").write_text(json.dumps(release))
+    (remote / "release.json").write_bytes((tmp_path / "release.json").read_bytes())
+    sign_release(tmp_path, remote)
     return remote, stage, assets
 
 
-def run(tmp_path, action="bundle", platform="unraid"):
+def run(tmp_path, action="bundle", platform="unraid", version=TAG):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    (tmp_path / "work").mkdir(mode=0o700)
+    curl = binary / "curl"
+    curl.write_text(r'''#!/bin/bash
+set -eu
+previous= output= status= url="${*: -1}"
+for argument in "$@"; do
+  [ "$previous" != -o ] || output="$argument"
+  [ "$argument" != -w ] || status=1
+  previous="$argument"
+done
+printf '%s\n' "$url" >> "$TEST_ROOT/fetches"
+if [ ! -f "$TEST_ROOT/remote/${url##*/}" ]; then
+  if [ -n "$status" ]; then printf 404; exit; fi
+  exit 22
+fi
+cp -- "$TEST_ROOT/remote/${url##*/}" "$output"
+[ -z "$status" ] || printf 200
+''')
+    curl.chmod(0o755)
     script = r'''
 set -eu
+umask 077
+source "$ROOT/tools/setup_source.sh"
+source "$ROOT/tools/setup_helper_only.sh"
 source "$ROOT/tools/setup_install_helper.sh"
 SETUP_HOME="$ROOT" SOURCE_URL=https://example.com/releases/download
-HELPER_RELEASE_TAG=v1.2.3 VERSION_TAG=v1.2.3 DETECTED_PLATFORM="$PLATFORM"
-HELPER_BUNDLE=""
+HELPER_RELEASE_TAG=v1.2.3 VERSION_TAG="$REQUESTED_VERSION" DETECTED_PLATFORM="$PLATFORM"
+HELPER_BUNDLE="" OWN_TAG=v1.2.3 SOURCE_SHA256="" RELEASE_STAGED=0
 RELEASE_MANIFEST="$TEST_ROOT/release.json" METHOD=compose-image
+WORK_ROOT="$TEST_ROOT/work" REF="$HELPER_RELEASE_TAG"
 die() { printf '%s\n' "$*" >&2; exit 1; }
 bounded() { "$@"; }
-curl() {
-  local previous= output= url="${*: -1}"
-  for argument in "$@"; do
-    if [ "$previous" = -o ]; then output="$argument"; fi
-    previous="$argument"
-  done
-  printf '%s\n' "$url" >> "$TEST_ROOT/fetches"
-  cp -- "$TEST_ROOT/remote/${url##*/}" "$output"
-}
+temp_in() { TMPF="$(mktemp "$@")"; }
 fs() {
-  if [ "$1" = release-tag ]; then
-    python3 -I -B - "$ROOT" "$2" <<'PYTHON'
-import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from shazzzbot.helper.formats import load
-print(load(json.loads(Path(sys.argv[2]).read_bytes()), 'release manifest', 1)['version'])
-PYTHON
-    return
-  fi
-  [ "$1" = verify ] || return 89
-  shift
-  python3 -I -B - "$ROOT" "$@" <<'PYTHON'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from tools.setup_artifacts import verify
-verify(Path(sys.argv[2]), sys.argv[3])
-PYTHON
+  if [ "$1" = extract ]; then touch "$TEST_ROOT/extracted"; fi
+  if [ "$1" = release-signed ]; then
+    python3 -I -B "$ROOT/tools/setup_manage.py" "$1" "$2" "$3" "$4" "$TEST_ROOT/signers" "$6" || return
+    if [ "${TAMPER_RELEASE_AFTER_VERIFY:-0}" = 1 ]; then
+      printf '{}' > "$2"
+      printf '%s\n' "$2" > "$TEST_ROOT/tampered-manifest-path"
+    fi
+  else python3 -I -B "$ROOT/tools/setup_manage.py" "$@"; fi
 }
-if [ "$ACTION" = release ]; then helper_release_manifest
-else helper_platform_bundle "$TEST_ROOT/stage"; fi
+if [ "$ACTION" = source ]; then
+  APP_DIR="$TEST_ROOT/app" ST_REF=""
+  mkdir -m 700 "$APP_DIR"
+  dry() { return 1; }
+  say() { :; }
+  docker() { touch "$TEST_ROOT/docker-called"; }
+  stage_release
+elif [ "$ACTION" = release ]; then helper_release_manifest
+elif [ "$ACTION" = prepare ]; then
+  HELPER_PREFLIGHT_DONE=1 HELPER_STAGE=""
+  prepare_helper_bundle
+elif [ "$ACTION" = unsigned ]; then helper_platform_bundle "$TEST_ROOT/stage"
+else RELEASE_DATA="$(cat "$RELEASE_MANIFEST")"; helper_platform_bundle "$TEST_ROOT/stage"; fi
 '''
     return subprocess.run(["bash", "-c", script], env={**os.environ, "ROOT": str(ROOT), "TEST_ROOT": str(tmp_path),
-                          "ACTION": action, "PLATFORM": platform}, capture_output=True, text=True,
-                          timeout=10, check=False)
+                          "PATH": f"{binary}:{os.environ['PATH']}", "ACTION": action, "PLATFORM": platform,
+                          "REQUESTED_VERSION": version},
+                          capture_output=True, text=True, timeout=20, check=False)
 
 
 def fetches(tmp_path):
@@ -131,11 +178,59 @@ def test_unsupported_helper_platform_refuses_before_any_fetch(tmp_path):
     assert fetches(tmp_path) == []
 
 
-def test_cached_release_rejects_invalid_tag_before_any_fetch(tmp_path):
+def test_invalid_requested_release_tag_is_rejected_before_any_fetch(tmp_path):
     bundle(tmp_path)
-    path = tmp_path / "release.json"
-    value = json.loads(path.read_bytes())
-    value["version"] = "../outside"
-    path.write_text(json.dumps(value))
-    result = run(tmp_path, action="release")
+    result = run(tmp_path, action="release", version="../outside")
     assert result.returncode != 0 and "invalid helper release version" in result.stderr and not fetches(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["files.json", "files.json.sig", "SHA256SUMS", "SHA256SUMS.sig"])
+def test_signature_failure_stops_before_any_helper_asset_or_home_write(tmp_path, name):
+    remote, stage, _ = bundle(tmp_path)
+    (remote / name).unlink()
+    home = tmp_path / "home"
+    home.mkdir()
+    sentinel = home / "keep"
+    sentinel.write_bytes(b"unchanged")
+    result = run(tmp_path, action="prepare")
+    assert result.returncode != 0 and "release signature does not verify" in result.stderr
+    allowed = {"release.json", "files.json", "files.json.sig", "SHA256SUMS", "SHA256SUMS.sig"}
+    assert all(url.rsplit("/", 1)[-1] in allowed for url in fetches(tmp_path))
+    assert list(stage.iterdir()) == [] and list(home.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"unchanged"
+
+
+def test_verified_release_fetches_the_helper_only_after_both_signatures(tmp_path):
+    _remote, _, _ = bundle(tmp_path)
+    result = run(tmp_path, action="prepare")
+    assert result.returncode == 0, result.stderr
+    assert [url.rsplit("/", 1)[-1] for url in fetches(tmp_path)] == [
+        "release.json", "files.json", "files.json.sig", "SHA256SUMS", "SHA256SUMS.sig",
+        "helper-unraid.json", "helper.pyz", "shazzzbot-helper-unraid.py"]
+
+
+def test_preparation_never_reopens_the_release_after_signature_verification(tmp_path, monkeypatch):
+    bundle(tmp_path)
+    monkeypatch.setenv("TAMPER_RELEASE_AFTER_VERIFY", "1")
+    result = run(tmp_path, action="prepare")
+    assert result.returncode == 0, result.stderr
+    changed = Path((tmp_path / "tampered-manifest-path").read_text().strip())
+    assert changed.read_text() == "{}"
+    assert fetches(tmp_path)[-1].endswith("/shazzzbot-helper-unraid.py")
+
+
+def test_inherited_release_cache_cannot_bypass_signature_verification(tmp_path, monkeypatch):
+    remote, _, _ = bundle(tmp_path)
+    monkeypatch.setenv("RELEASE_DATA", (tmp_path / "release.json").read_text())
+    monkeypatch.setenv("RELEASE_VERIFIED_TAG", TAG)
+    (remote / "files.json.sig").unlink()
+    result = run(tmp_path, action="prepare")
+    assert result.returncode != 0 and "release signature does not verify" in result.stderr
+    assert all(not url.endswith("/helper-unraid.json") for url in fetches(tmp_path))
+
+
+def test_helper_assets_refuse_an_unverified_release_before_fetch(tmp_path):
+    _, stage, _ = bundle(tmp_path)
+    result = run(tmp_path, action="unsigned")
+    assert result.returncode != 0 and "release signature was not verified" in result.stderr
+    assert fetches(tmp_path) == [] and list(stage.iterdir()) == []

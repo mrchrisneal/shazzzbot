@@ -1,3 +1,6 @@
+import pytest
+from aiohttp import web
+
 from shazzzbot import jellyfin
 
 
@@ -22,3 +25,15 @@ def test_streams_sends_the_token(serve):
     assert serve({"/Sessions": sessions},
                  lambda http, base: jellyfin.streams(http, base + "/", "k")) == {"direct play": 1}
     assert seen == {"auth": 'MediaBrowser Token="k"', "active": "120"}
+
+
+def test_streams_rejects_redirect_without_contacting_target(serve):
+    async def redirect(_request):
+        raise web.HTTPFound("/target")
+
+    async def target(_request):
+        pytest.fail("Jellyfin client followed a redirect")
+
+    with pytest.raises(ValueError, match="redirect"):
+        serve({"/Sessions": redirect, "/target": target},
+              lambda http, base: jellyfin.streams(http, base, "fixture"))

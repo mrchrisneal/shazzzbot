@@ -1,110 +1,131 @@
 {
- "stamp": "8c79db527d22",
+ "stamp": "9298370f9a7c",
  "runtime": [
   {
    "name": "pyodide.mjs",
-   "bytes": 17931,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide.mjs"
+   "bytes": 17758,
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.mjs",
+   "sha256": "1bb8cc14f9405aaa7cd4e00c12edd0a8539de9cc026618d6ee5a9663f367dc70"
   },
   {
    "name": "pyodide.asm.mjs",
-   "bytes": 1250344,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide.asm.mjs"
+   "bytes": 1250259,
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.asm.mjs",
+   "sha256": "22514b8be6980e28a02c8b1d6387ce8dfe666fc4edf8d547cff5dce29ff4d972"
   },
   {
    "name": "pyodide.asm.wasm",
-   "bytes": 9598218,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide.asm.wasm"
+   "bytes": 9597892,
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.asm.wasm",
+   "sha256": "e14d49ceca9b4a0e274ea918f3a898de2d3880b6e5573a6cfe1a2267ecc70329"
   },
   {
    "name": "python_stdlib.zip",
-   "bytes": 2545637,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/python_stdlib.zip"
+   "bytes": 2545550,
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/python_stdlib.zip",
+   "sha256": "2bd3394a145bfbbe5bbc9d9d6ab9136abbb986c6fef6c142b3a2962227aa5c28"
   },
   {
    "name": "pyodide-lock.json",
    "bytes": 119077,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide-lock.json"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide-lock.json",
+   "sha256": "5dc2fc119108bc148c7457dc86e7675b5c87e1cafd420b9c34c1eaef7b36c010"
   },
   {
    "name": "aiohappyeyeballs-2.6.1-py3-none-any.whl",
    "bytes": 15265,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/aiohappyeyeballs-2.6.1-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/aiohappyeyeballs-2.6.1-py3-none-any.whl",
+   "sha256": "50a7ba2443310b666476a25ee26e8e344b206990063559e1d01a1a51d9d9b253"
   },
   {
    "name": "aiohttp-3.13.5-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
    "bytes": 372252,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/aiohttp-3.13.5-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/aiohttp-3.13.5-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
+   "sha256": "2b55adc23e4f94f482434d43109b4c4f0b821042481b4d036b373657080f2984"
   },
   {
    "name": "aiosignal-1.4.0-py3-none-any.whl",
    "bytes": 7490,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/aiosignal-1.4.0-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/aiosignal-1.4.0-py3-none-any.whl",
+   "sha256": "2511cc2e015fb6f5da2558409fc1535e756a0447b25ea0cc7a59108234e88fa7"
   },
   {
    "name": "async_timeout-5.0.1-py3-none-any.whl",
    "bytes": 6233,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/async_timeout-5.0.1-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/async_timeout-5.0.1-py3-none-any.whl",
+   "sha256": "93dd062a64914a26f9fe0180bead01a2911defeb6eaacf5c366ceb6718ae2fda"
   },
   {
    "name": "attrs-26.1.0-py3-none-any.whl",
    "bytes": 67548,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/attrs-26.1.0-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/attrs-26.1.0-py3-none-any.whl",
+   "sha256": "0506ebb8e46c83017941a7239eecb2f74420d332cf1f341bddc43a217ab0bb66"
   },
   {
    "name": "charset_normalizer-3.4.7-py3-none-any.whl",
    "bytes": 61958,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/charset_normalizer-3.4.7-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/charset_normalizer-3.4.7-py3-none-any.whl",
+   "sha256": "9e437ef92fa51f06eedeb1ef092c0a887bd24fe0d40b1e900191117ce1653121"
   },
   {
    "name": "frozenlist-1.8.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
    "bytes": 32272,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/frozenlist-1.8.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/frozenlist-1.8.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
+   "sha256": "8cafdab2757de20cbccbf014f59c1c1b2d4ff2717b209c1211214dab39cdd48a"
   },
   {
    "name": "idna-3.11-py3-none-any.whl",
    "bytes": 71008,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/idna-3.11-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/idna-3.11-py3-none-any.whl",
+   "sha256": "1619419bc899f07c7a608a12e8238e5e0bc15bb25fec90cfe20a86bb849ba0d8"
   },
   {
    "name": "multidict-6.7.1-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
    "bytes": 27741,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/multidict-6.7.1-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/multidict-6.7.1-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
+   "sha256": "e864fd67ee8fef87f709c927f04dcb3281b89fe17ea9b6a3dd789e791eb0b516"
   },
   {
    "name": "pillow-12.2.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
    "bytes": 1037806,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pillow-12.2.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pillow-12.2.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
+   "sha256": "e29838b7a756e4ee0f27a9cfa9a387ee0dfa2e9dd44be2dd595130b9f9d93ac3"
   },
   {
    "name": "propcache-0.4.1-py3-none-any.whl",
    "bytes": 13305,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/propcache-0.4.1-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/propcache-0.4.1-py3-none-any.whl",
+   "sha256": "7277761c4448d5f4233a8314933fe299d3eec00b93715e128ab9fe887471868f"
   },
   {
    "name": "six-1.17.0-py2.py3-none-any.whl",
    "bytes": 11050,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/six-1.17.0-py2.py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/six-1.17.0-py2.py3-none-any.whl",
+   "sha256": "228c50f73aa7addf2c2ccf2979c256802a59ab69cad8152b31b9443cc8140f42"
   },
   {
    "name": "typing_extensions-4.15.0-py3-none-any.whl",
    "bytes": 44613,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/typing_extensions-4.15.0-py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/typing_extensions-4.15.0-py3-none-any.whl",
+   "sha256": "4fec68770a05408e668a4fa53d6bf4f0f684b9dacf820c7c5d6e97d3ad225e29"
   },
   {
    "name": "tzdata-2025.3-py2.py3-none-any.whl",
    "bytes": 348521,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/tzdata-2025.3-py2.py3-none-any.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/tzdata-2025.3-py2.py3-none-any.whl",
+   "sha256": "9ce669f4f075843c7ff6a3f3dc306ebafa504717ec7beb6aa2233693722ddcfc"
   },
   {
    "name": "yarl-1.23.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
    "bytes": 71419,
-   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/yarl-1.23.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
+   "url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/yarl-1.23.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
+   "sha256": "3348cbd41edcebd4ac481c759a6d99e16c73a8b2884365be0d80d3bf499a7bee"
   },
   {
    "name": "py_cord-2.8.1-py3-none-any.whl",
    "bytes": 1264633,
-   "url": "https://files.pythonhosted.org/packages/e3/a6/7aeceb7dfa04c0d390b89ea0b4b980963b93cd972ab6306ad9684811dc6c/py_cord-2.8.1-py3-none-any.whl"
+   "url": "https://files.pythonhosted.org/packages/e3/a6/7aeceb7dfa04c0d390b89ea0b4b980963b93cd972ab6306ad9684811dc6c/py_cord-2.8.1-py3-none-any.whl",
+   "sha256": "8b97a61cceb4ca9000fc3ac1190fa4c45ef6a521d88707953f7eeadc1bd57071"
   }
  ],
  "vendor": [

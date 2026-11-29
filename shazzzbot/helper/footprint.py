@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import constants, files, formats
+from . import constants, files, formats, hooktrust
 
 MNT = Path("/mnt")
 MOUNTINFO = Path("/proc/self/mountinfo")
@@ -33,6 +33,10 @@ def _read(path: Path, limit: int = MAX_BYTES) -> bytes:
     if len(data) > limit:
         raise ValueError("helper footprint input exceeds its size limit")
     return data
+
+
+def read_hook(path: Path) -> bytes:
+    return _read(path, hooktrust.HOOK_LIMIT)
 
 
 def _unescape(value: str) -> str:
@@ -216,7 +220,11 @@ def read_at(fd: int, name: str, limit: int = MAX_BYTES) -> bytes:
 
 
 def identity(fd: int) -> dict[str, Any]:
-    value = formats.load(json.loads(read_at(fd, ".identity.json", 65536)), "helper identity", 1)
+    return parse_identity(read_at(fd, ".identity.json", 65536))
+
+
+def parse_identity(data: bytes) -> dict[str, Any]:
+    value = formats.load(json.loads(data), "helper identity", 1)
     if set(value) != {"format", "install_id", "hook", "hook_sha256", "active"} \
             or type(value["active"]) is not bool \
             or not isinstance(value["install_id"], str) or re.fullmatch(r"[0-9a-f]{32}", value["install_id"]) is None \
@@ -252,6 +260,25 @@ def bundle(fd: int) -> dict[str, Any]:
     return value
 
 
+def selected_bundle(fd: int, cfg: dict[str, Any]) -> dict[str, Any]:
+    descriptor = cfg.get("_generation")
+    if descriptor is None:
+        return bundle(fd)
+    trust = read_hook_trust(identity(fd), home(cfg))
+    if trust["TRUST_FORMAT"] != 2 or trust["PENDING"] or trust["ACTIVE"] != descriptor:
+        raise ValueError("helper bundle does not match the selected generation")
+    with hooktrust.generation_dir(fd, hooktrust.GENERATION_ROOT) as root, \
+            hooktrust.generation_dir(root, descriptor["id"]) as folder:
+        value = bundle(folder)
+        records = value["files"]
+        size = os.stat("helper.pyz", dir_fd=folder, follow_symlinks=False).st_size
+        if records[BUNDLE_FILES[0]]["sha256"] != trust["ENTRY_SHA256"] \
+                or records["helper.pyz"]["sha256"] != descriptor["archive_sha256"] \
+                or records["helper.pyz"]["size"] != size or value["version"] != "v" + constants.VERSION:
+            raise ValueError("helper bundle does not match its flash pins")
+        return value
+
+
 def initialize(root: Path, install_id: str) -> None:
     if re.fullmatch(r"[0-9a-f]{32}", install_id) is None:
         raise ValueError("invalid helper install id")
@@ -281,17 +308,28 @@ def initialize(root: Path, install_id: str) -> None:
             raise ValueError("helper directory belongs to another installation")
 
 
-def _hook(value: dict[str, Any]) -> None:
-    data = _read(HOOK, 65536)
+def read_hook_trust(value: dict[str, Any], root: Path, *, require_boot: bool = True) -> dict:
+    data = read_hook(HOOK)
     if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), value["hook_sha256"]):
         raise ValueError("helper startup hook changed")
-    schedule = json.loads(_read(HOOK.parent.parent.parent / "schedule.json", 65536))
-    row = schedule.get("shazzzbot-helper") if isinstance(schedule, dict) else None
-    if not isinstance(row, dict) or row.get("frequency") != "boot" or row.get("script") != str(HOOK):
+    trust = hooktrust.parse_hook(data, str(root), str(HOOK), install_id=value["install_id"])
+    if not require_boot:
+        if trust["TRUST_FORMAT"] != 2:
+            raise ValueError("an unscheduled selector must use generation trust")
+    elif not boot_enabled(json.loads(_read(HOOK.parent.parent.parent / "schedule.json", 65536)), HOOK):
         raise ValueError("helper startup hook is not enabled")
+    return trust
 
 
-def identity_payload(root: Path, install_id: str, hook: Path | None = None, *, active: bool = True) -> bytes:
+def boot_enabled(schedule: object, hook: Path) -> bool:
+    """User Scripts runs every row whose script matches at boot; its own saves re-key rows by script path."""
+    return isinstance(schedule, dict) and any(
+        isinstance(row, dict) and row.get("frequency") == "boot" and row.get("script") == str(hook)
+        for row in schedule.values())
+
+
+def identity_payload(root: Path, install_id: str, hook: Path | None = None, *, active: bool = True,
+                     require_boot: bool = True) -> bytes:
     if hook is not None and hook != HOOK or type(active) is not bool:
         raise ValueError("invalid helper startup hook")
     with open_home(root) as fd:
@@ -299,9 +337,12 @@ def identity_payload(root: Path, install_id: str, hook: Path | None = None, *, a
         if value["install_id"] != install_id:
             raise ValueError("helper install identity mismatch")
         value["active"] = active
-        value["hook_sha256"] = hashlib.sha256(_read(HOOK, 65536)).hexdigest()
+        value["hook_sha256"] = hashlib.sha256(read_hook(HOOK)).hexdigest()
         if active:
-            _hook(value)
+            if require_boot:
+                read_hook_trust(value, root)
+            else:
+                read_hook_trust(value, root, require_boot=False)
         return json.dumps(formats.dump(value, 1)).encode()
 
 
@@ -311,20 +352,86 @@ def record_identity(root: Path, install_id: str, hook: Path | None = None, *, ac
         files.write_private(fd_path(fd) / ".identity.json", data)
 
 
-def guard(cfg: dict[str, Any], *, active: bool = True) -> None:
+def _guard_generation(cfg: dict[str, Any], fd: int, value: dict, *, readiness: bool) -> None:
+    from .generations import select
+
+    root = home(cfg)
+    try:
+        trust = read_hook_trust(value, root)
+    except ValueError:
+        old_digest = cfg.get("_hook_sha256")
+        new_digest = cfg.get("_commit_hook_sha256")
+        if not readiness or "_provisional" not in cfg or old_digest is None or new_digest is None \
+                or old_digest == new_digest or value["hook_sha256"] not in (old_digest, new_digest):
+            raise
+        pending_hook = value["hook_sha256"] == new_digest
+        value = {**value, "hook_sha256": old_digest if pending_hook else new_digest}
+        trust = read_hook_trust(value, root)
+        if trust["TRUST_FORMAT"] != 2 or trust["PENDING"] != pending_hook:
+            raise ValueError("helper generation launcher changed") from None
+    if trust["TRUST_FORMAT"] == 2 and trust["PENDING"]:
+        provisional = cfg.get("_provisional")
+        if not readiness or provisional is None:
+            raise ValueError("helper generation recovery is pending")
+        if not hooktrust.generation_pending(fd, provisional):
+            value = identity(fd)
+            if value["hook_sha256"] != cfg.get("_commit_hook_sha256"):
+                raise ValueError("helper generation recovery is pending")
+            trust = read_hook_trust(value, root)
+            if trust["TRUST_FORMAT"] != 2 or trust["PENDING"]:
+                raise ValueError("helper generation recovery is pending")
+    descriptor = trust.get("ACTIVE")
+    if trust["TRUST_FORMAT"] != 2 or descriptor != cfg["_generation"]:
+        raise ValueError("helper generation changed")
+    pending = trust["PENDING"]
+    if not pending:
+        pending = hooktrust.generation_pending(fd, cfg.get("_provisional") if readiness else None,
+                                               selector=trust.get(hooktrust.RECOVERY_FIELD))
+    if not value["active"]:
+        raise ValueError("helper generation launcher changed")
+    old = cfg.get("_hook_sha256", value["hook_sha256"])
+    if old != value["hook_sha256"] and (trust["PENDING"] or cfg.get("_commit_hook_sha256") != value["hook_sha256"]):
+        raise ValueError("helper generation launcher changed")
+    hooktrust.read_generation_entry(fd, trust, read_at)
+    select(fd, descriptor)
+    read_at(fd, "api.key", 4096)
+    if "_loaded_sha256" in cfg and cfg["_loaded_sha256"] != descriptor["archive_sha256"]:
+        raise ValueError("loaded archive no longer matches the helper generation")
+    cfg["_hook_sha256"] = value["hook_sha256"]
+    if not pending:
+        cfg.pop("_provisional", None)
+        cfg.pop("_commit_hook_sha256", None)
+
+
+def _guard_legacy(cfg: dict[str, Any], fd: int, value: dict, active: bool) -> None:
+    for name in CORE_FILES:
+        if name not in BUNDLE_FILES:
+            read_at(fd, name)
+    bundle(fd)
+    if active:
+        if not value["active"]:
+            raise ValueError("helper startup hook is not active")
+        trust = read_hook_trust(value, home(cfg))
+        if trust["TRUST_FORMAT"] != 1 or cfg["_config_sha256"] != trust["CONFIG_SHA256"] \
+                or hashlib.sha256(read_at(fd, "config.json")).hexdigest() != cfg["_config_sha256"]:
+            raise ValueError("helper config changed")
+        if "_hook_sha256" in cfg and cfg["_hook_sha256"] != value["hook_sha256"]:
+            raise ValueError("helper startup hook changed")
+        cfg["_hook_sha256"] = value["hook_sha256"]
+        if "_loaded_sha256" in cfg and cfg["_loaded_sha256"] not in trust["PINS"]:
+            raise ValueError("loaded helper archive is not pinned by flash")
+
+
+def guard(cfg: dict[str, Any], *, active: bool = True, readiness: bool = False) -> None:
     validate_paths(cfg)
     with open_home(cfg) as fd:
         value = identity(fd)
         if "_install_id" in cfg and cfg["_install_id"] != value["install_id"]:
             raise ValueError("helper installation identity changed")
-        for name in CORE_FILES:
-            if name not in BUNDLE_FILES:
-                read_at(fd, name)
-        bundle(fd)
-        if active:
-            if not value["active"]:
-                raise ValueError("helper startup hook is not active")
-            _hook(value)
+        if "_generation" in cfg:
+            _guard_generation(cfg, fd, value, readiness=readiness)
+        else:
+            _guard_legacy(cfg, fd, value, active)
     with files.trusted_open(WORK, directory=True) as fd:
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             raise ValueError("unsafe helper work directory")

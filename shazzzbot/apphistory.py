@@ -143,7 +143,8 @@ class AppHistory:
                                                 if now - window <= at <= now}
 
     def _record_ids(self, metric: str, name: str, snapshot: Snapshot, now: float) -> None:
-        if name in snapshot.grouped_apps or name.startswith(("*", "VM:", "LXC:")):
+        if (snapshot.app_instances is None or name in (snapshot.grouped_apps or ())
+                or name.startswith(("*", "VM:", "LXC:"))):
             self.instances[metric].pop(name, None)
             return
         seen = self.instances[metric].setdefault(name, {})
@@ -175,7 +176,7 @@ class AppHistory:
             for metric, full, top in (("cpu", snapshot.apps_cpu, snapshot.top_cpu),
                                       ("ram", snapshot.apps_ram, snapshot.top_ram)):
                 totals: defaultdict[str, float] = defaultdict(float)
-                for name, value in full.items() if full is not None else top:
+                for name, value in full.items() if full is not None else (top or ()):
                     if _name(name) and _number(value, 1e15):
                         totals[name] += value
                 for name, value in totals.items():

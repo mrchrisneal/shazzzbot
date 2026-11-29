@@ -24,7 +24,7 @@ class Client:
         return await forgeruns.read(api, repo, github=True)
 
     async def pushes(self, api: API, repo: str) -> list[Entry]:
-        return await commits(api, repo, f"/repos/{repo}/commits", {"page": 1, "per_page": 3})
+        return await commits(api, repo, f"/repos/{repo}/commits", {"page": 1, "per_page": api.commit_limit})
 
     async def issues(self, api: API, repo: str) -> list[Entry]:
         counts = []

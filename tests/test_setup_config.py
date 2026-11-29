@@ -1,20 +1,23 @@
-import importlib.util
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 
+from tools import setup_config as wizard
+
 ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("setup_config", ROOT / "tools" / "setup_config.py")
-assert spec and spec.loader
-wizard = importlib.util.module_from_spec(spec)
-sys.modules["setup_config"] = wizard
-spec.loader.exec_module(wizard)
 
 TOKEN = "MTAxMjM0NTY3ODkwMTIzNDU2Nzg5.GaBcDe.abcdefghijklmnopqrstuvwxyz0123456789"
 GUILD, A, B, C = "123456789012345678", "223456789012345678", "323456789012345678", "423456789012345678"
 CHANNELS = [{"id": A, "name": "status", "category": "Ops"}, {"id": B, "name": "audit", "category": ""},
             {"id": C, "name": "bot", "category": ""}]
+
+
+def test_invite_adds_manage_messages_without_changing_the_existing_permissions():
+    assert wizard.INVITE.format(A) == (
+        f"https://discord.com/oauth2/authorize?client_id={A}&scope=bot+applications.commands&permissions=125952")
+    assert 125952 == 117760 | (1 << 13)
 
 
 @pytest.fixture
@@ -164,3 +167,23 @@ def test_candidate_role_cannot_be_overridden_by_the_env_file(tmp_path):
     (tmp_path / ".env").write_text("SHAZZZBOT_ROLE=relay\n")
     with pytest.raises(ValueError, match="match the selected role"):
         wizard.validate_candidate(tmp_path, "bot")
+
+
+@pytest.mark.parametrize(("replies", "fields"), [
+    ([""], {}),
+    (["api", "https://unraid.example", ""], {"url": "https://unraid.example"}),
+    (["api", "https://unraid.example", "name", "unraid.example"],
+     {"url": "https://unraid.example", "tls_name": "unraid.example"}),
+    (["api", "https://unraid.example", "pin", "a" * 64],
+     {"url": "https://unraid.example", "tls_sha256": "a" * 64}),
+])
+def test_host_source_uses_the_default_or_writes_only_selected_tls_fields(monkeypatch, api_mode, replies, fields):
+    answers = iter(replies)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(wizard, "input_line", lambda _: next(answers))
+    cfg = (ROOT / "config.example.toml").read_text().splitlines()
+    extra = wizard.unraid_api(wizard.Wizard(True), cfg)
+    text = "\n".join(cfg) + "\n" + extra
+    assert wizard.bot_source(text) == ("api" if fields else "files")
+    assert tomllib.loads(text).get("unraid_api", {}) == fields
+    assert "UNRAID_API_KEY=" not in text

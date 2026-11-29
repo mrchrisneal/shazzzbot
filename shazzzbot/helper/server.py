@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import builtins
 import configparser
 import contextlib
 import hashlib
@@ -15,8 +14,9 @@ from asyncio.exceptions import TimeoutError as AsyncTimeoutError
 from pathlib import Path
 from typing import Any, cast
 
-from . import audit, files, footprint, installation, process, security, updates
+from . import audit, files, footprint, generation_ready, installation, process, security, updates
 from .auth import ProtocolMismatch, Verifier, canonical
+from .config import API_PROFILE
 from .constants import MAX_REQUEST, MAX_UPDATE, PROTOCOL, VERSION, Send
 from .platforms.base import Platform
 
@@ -25,7 +25,7 @@ class Helper(Verifier):
     def __init__(self, cfg: dict[str, Any], key: bytes, path: Path, platform: Platform):
         self.cfg, self.key, self.path = cfg, key, footprint.home(cfg) / "helper.pyz"
         self.sha256 = cfg.get("_loaded_sha256") or hashlib.sha256(files.private_read(path, MAX_UPDATE)).hexdigest()
-        installation.guard(cfg)
+        installation.readiness_guard(cfg)
         self.env = updates.environment(cfg)
         self.audit = audit.Audit(cfg, key)
         super().__init__(key)
@@ -70,22 +70,25 @@ class Helper(Verifier):
             output.append(obj["out"] + "\n")
         if await self.run(argv, collect) != 0:
             raise ValueError("live inventory unavailable")
-        return "".join(output).splitlines()
+        return [line for line in "".join(output).splitlines() if line]
 
     async def resolve(self, family: str, op: str, name: str) -> list[str]:
         return await self.platform.resolve(family, op, name, self.cfg, self.query)
 
     async def read(self, action: str, emit: Send) -> int:
         installation.guard(self.cfg)
+        label = {"vms": "VM inventory", "telemetry": "telemetry"}.get(action, "tasks")
+        failed = label + " collection failed"
         try:
             timeout = min(self.cfg["action_timeout"], 5)
-            data = await asyncio.wait_for(self.platform.read(action, timeout, self.cfg["output_bytes"]), timeout)
+            data = await asyncio.wait_for(self.platform.read(
+                action, timeout, self.cfg["output_bytes"], self.query, smart=self.cfg["profile"] != "api"), timeout)
             payload = {action: data}
             if not isinstance(data, dict) or len(canonical(payload)) > self.cfg["output_bytes"]:
-                raise ValueError("tasks output limit exceeded")
+                raise ValueError("read output limit exceeded")
         except (OSError, ValueError, TypeError, AsyncTimeoutError, configparser.Error, RecursionError) as error:
-            self.audit.add("tasks collection failed (" + type(error).__name__ + ")")
-            await emit({"error": "tasks collection failed"})
+            self.audit.add(failed + " (" + type(error).__name__ + ")")
+            await emit({"error": failed})
             return 1
         await emit(payload)
         return 0
@@ -106,7 +109,7 @@ class Helper(Verifier):
                 updates.version_number(v)
                 self.audit.notice(v, digest, self.sha256, self.path)
             with footprint.open_home(self.cfg) as home:
-                bundle = footprint.bundle(home)
+                bundle = footprint.selected_bundle(home, self.cfg)
             await emit({"version": VERSION, "sha256": self.sha256, "protocol": PROTOCOL,
                         "bundle_version": bundle["version"].removeprefix("v"),
                         "entry_sha256": bundle["files"][footprint.BUNDLE_FILES[0]]["sha256"]})
@@ -116,14 +119,16 @@ class Helper(Verifier):
         if readonly:
             if action not in self.cfg["enabled"] or args:
                 raise ValueError("action not enabled or takes no arguments")
-            family, op, name = action, "", "host"
+            family, op = action, ""
         else:
             pieces = action.split(".")
             if len(pieces) != 2 or pieces[0] not in self.cfg["enabled"] or pieces[0] not in self.platform.operations \
                     or pieces[1] not in self.platform.operations[pieces[0]]:
                 raise ValueError("action not enabled")
             family, op = pieces
-            name = self.platform.target(family, args)
+        if self.cfg["profile"] == "api" and family not in API_PROFILE:
+            raise ValueError("action not allowed in api profile")
+        name = "host" if readonly else self.platform.target(family, args)
         target = family + ":" + name
         if target in self.busy:
             await emit({"error": "busy"})
@@ -133,7 +138,7 @@ class Helper(Verifier):
         self.actions.add(task)
         try:
             await self.platform.ensure_safe(self.cfg["accept_flash_share"])
-            self.audit.add("action " + action + " target=" + name)
+            self.audit.add("action " + action + " target=" + name, echo=False)
             if readonly:
                 rc = await self.read(action, emit)
             else:
@@ -143,7 +148,7 @@ class Helper(Verifier):
                         else await self.run(argv, emit)
                 except OSError:
                     rc = 127
-            self.audit.add(f"done {action} target={name} rc={rc}")
+            self.audit.add(f"done {action} target={name} rc={rc}", echo=rc != 0)
             await emit({"done": rc, "secs": round(time.monotonic() - started, 3)})
         finally:
             self.busy.remove(target)
@@ -163,11 +168,19 @@ class Helper(Verifier):
         try:
             peer = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             _, uid, _ = struct.unpack("3i", peer)
-            if uid not in self.cfg["peer_uids"]:
+            internal_readiness = uid == 0 and "_generation" in self.cfg
+            declared_peer = uid in self.cfg["peer_uids"]
+            if not internal_readiness and not declared_peer:
                 raise ValueError("denied")
             raw = await asyncio.wait_for(reader.readline(), self.cfg["read_timeout"])
             action, args = self.verify(raw)
             self.protocol_mismatch = None
+            if internal_readiness and action == generation_ready.ACTION and not args:
+                installation.readiness_guard(self.cfg)
+                await emit(generation_ready.reply(self.cfg["_generation"]))
+                return
+            if not declared_peer:
+                raise ValueError("denied")
             await self.dispatch(action, args, emit)
         except ProtocolMismatch as error:
             mismatch = (error.expected, error.received)
@@ -188,7 +201,7 @@ class Helper(Verifier):
 
 
 async def serve(helper: Helper) -> bool:
-    installation.guard(helper.cfg)
+    installation.readiness_guard(helper.cfg)
     _, lock = files.runtime(helper.cfg)
     with files.trusted_open(Path(helper.cfg["socket"]).parent, directory=True) as directory:
         return await _serve(helper, footprint.fd_path(directory) / "helper.sock", lock)
@@ -197,6 +210,7 @@ async def serve(helper: Helper) -> bool:
 async def _serve(helper: Helper, path: Path, lock: int) -> bool:
     pidfile = path.parent / "helper.pid"
     stop = asyncio.Event()
+    admitted = asyncio.Event()
     restart = False
     unavailable = False
 
@@ -211,7 +225,7 @@ async def _serve(helper: Helper, path: Path, lock: int) -> bool:
         while True:
             await asyncio.sleep(1)
             try:
-                installation.guard(helper.cfg)
+                installation.readiness_guard(helper.cfg)
             except (OSError, ValueError):
                 unavailable = True
                 helper.audit.add("helper disabled; installation or startup hook is unavailable")
@@ -219,6 +233,12 @@ async def _serve(helper: Helper, path: Path, lock: int) -> bool:
                 for action in helper.actions.copy():
                     action.cancel()
                 return
+            if "_provisional" not in helper.cfg:
+                admitted.set()
+
+    async def check_release() -> None:
+        await admitted.wait()
+        await helper.check_release()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, halt)
     loop.add_signal_handler(signal.SIGUSR1, halt, True)
@@ -235,10 +255,10 @@ async def _serve(helper: Helper, path: Path, lock: int) -> bool:
         identity = {"pid": os.getpid(), "start": files.process_start(os.getpid()), "path": str(helper.path),
                     "action_timeout": helper.cfg["action_timeout"]}
         files.write_private(pidfile, canonical(identity))
-        ready = getattr(builtins, "_shazzzbot_ready", None)
-        if ready is not None:
-            ready(helper.sha256)
-        release = asyncio.create_task(helper.check_release())
+        updates.serving(helper.cfg)
+        if "_provisional" not in helper.cfg:
+            admitted.set()
+        release = asyncio.create_task(check_release())
         watchdog = asyncio.create_task(supervise())
         while not stop.is_set():
             try:
@@ -249,6 +269,9 @@ async def _serve(helper: Helper, path: Path, lock: int) -> bool:
                 helper.audit.safe_flush()
     finally:
         helper.stopping = True
+        preparation = helper.cfg.pop("_preparation", None)
+        if preparation is not None:
+            preparation[0].close()
         if release is not None:
             release.cancel()
             await asyncio.gather(release, return_exceptions=True)
@@ -269,7 +292,7 @@ async def _serve(helper: Helper, path: Path, lock: int) -> bool:
             await server.wait_closed()
         try:
             try:
-                installation.guard(helper.cfg)
+                installation.readiness_guard(helper.cfg)
             except (OSError, ValueError):
                 unavailable = True
             event = path.parent / "update.json"

@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from tests import test_setup_sh as installer
-from tests.test_setup_sh import calls, run
+from tests import setup_shkit as installer
+from tests.setup_shkit import calls, run
 
 env = installer.env
 
@@ -67,7 +67,7 @@ def test_unsupported_bot_host_stops_before_mutation_but_relay_remains_supported(
 
 @pytest.mark.parametrize("problem", ["pending", "platform"])
 def test_current_install_does_not_bypass_recovery_or_platform_checks(env, problem):
-    first = installer.bot(env, "compose-image")
+    first = installer.bot({**env, "SHAZZZBOT_HEALTH_TIMEOUT": "30"}, "compose-image")
     assert first.returncode == 0, first.stderr
     if problem == "pending":
         Path(env["SHAZZZBOT_BACKUP_DIR"], "pending").write_text("interrupted-install\n")

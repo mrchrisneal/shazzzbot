@@ -1,5 +1,4 @@
 import asyncio
-import builtins
 import hashlib
 import json
 import multiprocessing
@@ -14,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from shazzzbot.helper import constants, footprint, installation
+from shazzzbot.helper import constants, footprint, installation, updates
 from shazzzbot.helper import files as storage
 from shazzzbot.helper import server as service
 from tests.test_helper_support import signal_callbacks, signed
@@ -56,10 +55,10 @@ def test_unix_server_real_signed_hello_and_sigterm_cleanup(helper, monkeypatch, 
                 ready.set()
         monkeypatch.setattr(storage, "write_private", write)
         acknowledge = Mock()
-        monkeypatch.setattr(builtins, "_shazzzbot_ready", acknowledge, raising=False)
+        monkeypatch.setattr(updates, "serving", acknowledge)
         task = asyncio.create_task(service.serve(helper))
         await ready.wait()
-        acknowledge.assert_called_once_with(helper.sha256)
+        acknowledge.assert_called_once_with(helper.cfg)
         assert not Path.cwd().is_relative_to(helper.path.parent)
         for descriptor in Path("/proc/self/fd").iterdir():
             try:
@@ -125,7 +124,11 @@ def test_periodic_log_flush_update_notice_and_manual_reexec_signal(helper, monke
     assert ("manual update old -> new" in log) is outdated
 
 
-def test_server_start_failure_releases_runtime_lock(helper, monkeypatch, tmp_path):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_server_start_failure_releases_runtime_lock(helper, monkeypatch, tmp_path, prepared):
+    channel = Mock()
+    if prepared:
+        helper.cfg["_preparation"] = (channel, {})
     monkeypatch.setattr(asyncio, "start_unix_server", AsyncMock(side_effect=OSError("bind failed")))
     async def go():
         signal_callbacks(asyncio.get_running_loop(), monkeypatch)
@@ -134,6 +137,7 @@ def test_server_start_failure_releases_runtime_lock(helper, monkeypatch, tmp_pat
     asyncio.run(go())
     _, fd = storage.runtime(helper.cfg)
     os.close(fd)
+    assert channel.close.call_count == int(prepared)
 
 
 def test_audit_redacts_key_from_stdout_and_stderr(helper, capsys):
@@ -161,7 +165,7 @@ def test_shutdown_waits_for_busy_actions_and_survives_log_permission_drift(helpe
             await release.wait()
             return 0
         helper.run = run
-        monkeypatch.setattr(builtins, "_shazzzbot_ready", lambda digest: listening.set(), raising=False)
+        monkeypatch.setattr(updates, "serving", lambda cfg: listening.set())
         action = asyncio.create_task(helper.dispatch("parity.check", {}, AsyncMock()))
         await begun.wait()
         server = asyncio.create_task(service.serve(helper))
@@ -206,7 +210,7 @@ def test_watchdog_stops_and_cancels_owned_actions_without_recreating_the_home(he
             return 0
         helper.run = run
         monkeypatch.setattr(asyncio, "sleep", tick)
-        monkeypatch.setattr(builtins, "_shazzzbot_ready", lambda digest: listening.set(), raising=False)
+        monkeypatch.setattr(updates, "serving", lambda cfg: listening.set())
         signal_callbacks(asyncio.get_running_loop(), monkeypatch)
         action = asyncio.create_task(helper.dispatch("parity.check", {}, AsyncMock()))
         await begun.wait()
@@ -262,10 +266,15 @@ def test_audit_does_not_recreate_a_removed_helper_home(helper):
 
 
 def test_loaded_archive_hash_is_reported_even_when_the_canonical_path_changes(helper):
-    helper.cfg["_loaded_sha256"] = "c" * 64
+    original = helper.sha256
+    helper.cfg["_loaded_sha256"] = original
+    storage.write_private(helper.path, b"changed canonical archive", 0o700)
     new = service.Helper(helper.cfg, helper.key, helper.path, helper.platform)
-    assert new.sha256 == "c" * 64 and new.path == helper.path
+    assert new.sha256 == original and new.path == helper.path
     installation.guard(new.cfg)
+    helper.cfg["_loaded_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="pinned by flash"):
+        service.Helper(helper.cfg, helper.key, helper.path, helper.platform)
 
 
 def test_idle_helper_process_holds_no_pool_descriptors_or_working_directory(helper):
@@ -274,7 +283,7 @@ def test_idle_helper_process_holds_no_pool_descriptors_or_working_directory(help
     reader, writer = context.Pipe(duplex=False)
     def daemon():
         os.chdir(footprint.ensure_workdir())
-        builtins._shazzzbot_ready = lambda digest: writer.send(os.getpid())
+        updates.serving = lambda cfg: writer.send(os.getpid())
         asyncio.run(service.serve(helper))
     child = context.Process(target=daemon)
     child.start()
@@ -304,3 +313,43 @@ def test_idle_helper_process_holds_no_pool_descriptors_or_working_directory(help
             child.kill()
             child.join(5)
     assert child.exitcode == 0
+
+
+def test_provisional_helper_checks_releases_only_after_the_watchdog_observes_commit(helper, monkeypatch):
+    helper.cfg["_provisional"] = "a" * 64
+    ready_guard = Mock()
+    monkeypatch.setattr(installation, "readiness_guard", ready_guard)
+
+    async def go():
+        callbacks = signal_callbacks(asyncio.get_running_loop(), monkeypatch)
+        ticks, tick_started = asyncio.Queue(), asyncio.Queue()
+        release = asyncio.Event()
+
+        async def tick(_delay):
+            tick_started.put_nowait(None)
+            await ticks.get()
+
+        async def check_release():
+            assert "_provisional" not in helper.cfg
+            release.set()
+
+        monkeypatch.setattr(service.asyncio, "sleep", tick)
+        helper.check_release = AsyncMock(side_effect=check_release)
+        server = asyncio.create_task(service.serve(helper))
+        try:
+            await asyncio.wait_for(tick_started.get(), 2)
+            ticks.put_nowait(None)
+            await asyncio.wait_for(tick_started.get(), 2)
+            assert ready_guard.call_count == 2
+            helper.check_release.assert_not_awaited()
+            helper.cfg.pop("_provisional")
+            ticks.put_nowait(None)
+            await asyncio.wait_for(release.wait(), 2)
+            helper.check_release.assert_awaited_once()
+        finally:
+            if signal.SIGTERM in callbacks:
+                halt, args = callbacks[signal.SIGTERM]
+                halt(*args)
+            await asyncio.wait_for(server, 2)
+
+    asyncio.run(go())

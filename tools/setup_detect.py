@@ -8,10 +8,9 @@ import selectors
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from shazzzbot.helper import formats
-from shazzzbot.helper.constants import RELEASE_URL, REPO
+from shazzzbot.helper import footprint, formats
+from shazzzbot.helper.constants import REPO
 from tools.setup_files import host_identity, inspect_file, read_safe
 
 MAX_BYTES = 1024 * 1024
@@ -19,13 +18,14 @@ MAX_CONTAINERS = 1024
 WAIT = 5
 SOURCE = f"https://github.com/{REPO}"
 DEFAULTS = ("/mnt/user/appdata/shazzzbot", "/var/lib/shazzzbot-relay")
+PARKED = re.compile(r"(shazzzbot|shazzzbot-proxy|shazzzbot-relay)-(prev|new)-[0-9]{8}-[0-9]{6}\.[0-9a-f]{12}")
 OS_RELEASE = Path("/etc/os-release")
 INIT = Path("/proc/1/comm")
 METHODS = {"compose-image", "compose-build", "docker-run", "bot-only"}
 INSPECT = ('{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},'
            '"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},'
            '"running":{{json .State.Running}},"state":{{json .State.Status}},'
-           '"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}}')
+           '"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}}}')
 
 
 def _text(value: object) -> str:
@@ -44,10 +44,10 @@ def _path(value: object) -> str:
 
 def _install_path(value: object) -> str:
     path = Path(_path(value))
-    if path.parts[:3] == ("/", "mnt", "user"):
-        from shazzzbot.helper.footprint import resolve_home
+    if path.parts[:3] in {("/", "mnt", "user"), ("/", "mnt", "user0")}:
+        from tools.setup_data import resolve_app_share
 
-        path = resolve_home(path)
+        path = resolve_app_share(path)
     return str(path)
 
 
@@ -94,13 +94,96 @@ def _version(value: object) -> str:
     return ""
 
 
-def containers(image: str) -> list[dict]:
-    ids = _run(["docker", "ps", "-aq"]).decode().split()
+def _inspect_all(*, complete: bool = False) -> str:
+    ids = _run(["docker", "ps", "-aq", *(["--no-trunc"] if complete else [])]).decode().split()
     if len(ids) > MAX_CONTAINERS or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
         raise ValueError("invalid or excessive Docker container list")
-    if not ids:
-        return []
-    raw = _run(["docker", "inspect", "--format", INSPECT, *ids]).decode()
+    raw = _run(["docker", "inspect", "--format", INSPECT, *ids]).decode() if ids else ""
+    if complete:
+        found = [json.loads(line)["id"] for line in raw.splitlines()]
+        lengths = {len(item) for item in ids}
+        if found and (not all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+                              for item in found) or len(lengths) != 1):
+            raise ValueError("invalid Docker container identities")
+        width = next(iter(lengths), 64)
+        if len(found) != len(ids) or len(set(ids)) != len(ids) or {item[:width] for item in found} != set(ids):
+            raise ValueError("Docker inventory changed during inspection")
+    return raw
+
+
+def data_inventory() -> list[dict]:
+    rows = []
+    for line in _inspect_all(complete=True).splitlines():
+        value = json.loads(line)
+        if not isinstance(value.get("labels"), (dict, type(None))) or not isinstance(value.get("mounts"), list) \
+                or type(value.get("running")) is not bool or value.get("state") not in {
+                    "running", "created", "restarting", "removing", "paused", "exited", "dead",
+                }:
+            raise ValueError("invalid Docker inspection for data preflight")
+        rows.append(value)
+    return rows
+
+
+def data_environment(identifier: str) -> dict[str, str]:
+    if re.fullmatch(r"[0-9a-f]{64}", identifier) is None:
+        raise ValueError("invalid Docker container identity")
+    raw = _run(["docker", "inspect", "--format", "{{json .Config.Env}}", identifier])
+    try:
+        values = json.loads(raw)
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ValueError
+        result = {}
+        for value in values:
+            key, sep, setting = value.partition("=")
+            if key in {"HEARTBEAT", "RELAY_DIR", "SHAZZZBOT_CONFIG", "SHAZZZBOT_DATA_GENERATION"}:
+                if not sep or key in result:
+                    raise ValueError
+                result[key] = setting
+    except (ValueError, RecursionError):
+        raise ValueError("invalid Docker environment for data preflight") from None
+    return result
+
+
+def data_image(identifier: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{64}", identifier) is None:
+        raise ValueError("invalid Docker container identity")
+    image = _run(["docker", "inspect", "--format", "{{.Image}}", identifier], cap=128).decode().strip()
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", image) is None:
+        raise ValueError("invalid Docker data candidate image")
+    return image
+
+
+def occupants(install_id: str, roots: list[str]) -> list[str]:
+    """Containers without this install's label that mount a root or a path under it; another install's also a parent."""
+    paths = []
+    for root in roots:
+        path = Path(_install_path(root))
+        paths.append(path)
+        if path.parts[:2] == ("/", "mnt") and len(path.parts) > 4 and path.parts[3] == "appdata":
+            paths += [Path("/mnt", share, *path.parts[3:]) for share in ("user", "user0")]
+    found = []
+    for line in _inspect_all().splitlines():
+        value = json.loads(line)
+        if not isinstance(value, dict) or not isinstance(value.get("mounts"), list):
+            raise TypeError("invalid Docker inspection")
+        label = (value.get("labels") or {}).get("org.shazzzbot.install")
+        if label == install_id:
+            continue
+        for item in value["mounts"]:
+            if not isinstance(item, dict):
+                raise TypeError("invalid Docker mount")
+            raw = _text(item.get("Source", ""))
+            if not raw.startswith("/"):
+                continue
+            source = Path(os.path.normpath(raw))
+            if any(source == root or root in source.parents or (label and source in root.parents) for root in paths):
+                found.append(_text(value.get("name")).lstrip("/"))
+                break
+    return found
+
+
+def containers(image: str) -> list[dict]:
+    raw = _inspect_all()
     result = []
     for line in raw.splitlines():
         value = json.loads(line)
@@ -129,11 +212,15 @@ def containers(image: str) -> list[dict]:
             if not isinstance(item, dict):
                 raise TypeError("invalid Docker mount")
             destination = _text(item.get("Destination", ""))
-            if destination in {"/config", "/config/config.toml", "/config/.env", "/data"}:
-                mounts.append({"source": _path(item.get("Source")), "destination": destination})
+            if destination in {"/config", "/config/config.toml", "/config/.env", "/data", "/run/shazzzbot-upgrade"}:
+                entry = {"source": _path(item.get("Source")), "destination": destination}
+                if destination in {"/data", "/run/shazzzbot-upgrade"}:
+                    entry.update(type=item.get("Type"), writable=item.get("RW"))
+                mounts.append(entry)
         result.append({"id": _text(value.get("id")), "name": _text(value.get("name")).lstrip("/"),
                        "image": found_image, "labels": labels, "mounts": mounts,
-                       "running": value["running"], "proxy": proxy,
+                       "running": value["running"], "proxy": proxy, "leftover": not value["running"]
+                       and PARKED.fullmatch(_text(value.get("name")).lstrip("/")) is not None,
                        "health": value.get("health"), "state": value.get("state")})
     return result
 
@@ -177,6 +264,8 @@ def _presence(path: Path, *, private: bool = False) -> str:
 
 
 def _locations(rows: list[dict], requested: str) -> list[str]:
+    from tools.setup_data_consumer import install_root
+
     paths = [requested] if requested else list(DEFAULTS)
     for row in rows:
         if row["proxy"]:
@@ -184,9 +273,7 @@ def _locations(rows: list[dict], requested: str) -> list[str]:
         working = row["labels"]["com.docker.compose.project.working_dir"]
         if working:
             paths.append(_path(working))
-        for mount in row["mounts"]:
-            source = Path(mount["source"])
-            paths.append(str(source if mount["destination"] == "/config" else source.parent))
+        paths.extend(str(root) for mount in row["mounts"] if (root := install_root(mount)) is not None)
     result = []
     for path in paths:
         try:
@@ -198,13 +285,15 @@ def _locations(rows: list[dict], requested: str) -> list[str]:
 
 
 def _installed(path: str, rows: list[dict], machine: str) -> dict | None:
+    from tools.setup_data_consumer import reported_data, runtime_uid
+
     root = Path(path)
     identity = _identity(root, machine)
     config = _presence(root / "config.toml", private=True)
     env = _presence(root / ".env", private=True)
     if identity is None and config == env == "missing":
         return None
-    mine = [row for row in rows if not row["proxy"] and identity is not None
+    mine = [row for row in rows if not row["proxy"] and not row.get("leftover") and identity is not None
             and row["labels"]["org.shazzzbot.install"] == identity["install_id"]]
     missing = []
     if identity is None:
@@ -229,30 +318,19 @@ def _installed(path: str, rows: list[dict], machine: str) -> dict | None:
             missing.append("running Docker socket proxy")
     active = [row for row in mine if row["running"]]
     running = active[0] if len(active) == 1 else None
+    data = None
+    if running is not None and identity is not None:
+        try:
+            data = reported_data(root, running, identity["install_id"], runtime_uid())
+        except (OSError, ValueError):
+            missing.append("verified data generation for the running application")
     version = _version(running["labels"]["org.opencontainers.image.version"]) if running else ""
     if not version and running:
         version = _version(running["image"].rsplit(":", 1)[-1])
     if not version and identity:
         version = _version(identity.get("ref"))
-    return {"app": path, "identity": identity, "containers": mine, "missing": missing,
+    return {"app": path, "identity": identity, "containers": mine, "missing": missing, "data": data,
             "version": version, "owned": identity is not None and bool(mine)}
-
-
-def latest_release(url: str) -> str:
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return ""
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None \
-            or parsed.query or parsed.fragment:
-        return ""
-    try:
-        raw = _run(["curl", "-q", "-fsSL", "--proto", "=https", "--max-time", str(WAIT),
-                    "--max-filesize", "65536", "--", url], 65536)
-        value = json.loads(raw)
-    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
-        return ""
-    return _version(value.get("tag_name")) if isinstance(value, dict) else ""
 
 
 def platform(marker: str) -> str:
@@ -279,14 +357,31 @@ def _helper(helper: str, hook: str) -> list[str]:
     if identity == "missing" and _presence(home / "helper.pyz") == "missing" \
             and _presence(entry / "script") == "missing":
         return ["Helper: not installed"]
-    missing = [name for name in ("helper.pyz", "config.json", "api.key", "policy.json", ".identity.json")
-               if _presence(home / name, private=True) != "present"]
+    names = ("helper.pyz", "config.json", "api.key", "policy.json", ".identity.json")
+    missing = []
+    if (home / "generations").is_dir():
+        from shazzzbot.helper import generations, hooktrust
+        from tools.setup_helper_only import installed_trust
+
+        try:
+            body = footprint.read_hook(entry / "script")
+            if hooktrust.declares_format(body, 2):
+                names = ("config.json", "api.key", ".identity.json")
+                with footprint.open_home(home) as fd:
+                    trust = installed_trust(home, fd, body, hook=entry / "script")
+                    generations.select(fd, trust["ACTIVE"])
+                    hooktrust.read_generation_entry(fd, trust, footprint.read_at)
+                    if trust["PENDING"]:
+                        missing.append("helper generation pending")
+        except (OSError, ValueError, TypeError):
+            missing.append("helper generation")
+    missing.extend(name for name in names if _presence(home / name, private=True) != "present")
     if _presence(entry / "script") != "present":
         missing.append("startup hook")
     schedule = entry.parent.parent / "schedule.json"
     try:
         values = _read_json(schedule)
-        active = values.get("shazzzbot-helper") == {"frequency": "boot", "script": str(entry / "script")}
+        active = footprint.boot_enabled(values, entry / "script")
     except (OSError, ValueError, TypeError, RecursionError):
         active = False
     if not active:
@@ -324,6 +419,8 @@ def detect(app: str, helper: str, hook: str, image: str, latest: str, role: str,
         selected = candidates[0] if len(candidates) == 1 else None
     for value in candidates:
         lines.append("Install directory: " + value["app"])
+        if value["data"] is not None:
+            lines.append("Data directory: " + str(value["data"]))
         lines.extend("Container: " + row["name"] + " (" + row["image"] + ")" for row in value["containers"])
         lines.append("Config: " + str(Path(value["app"]) / "config.toml"))
         lines.append("Environment: " + str(Path(value["app"]) / ".env"))
@@ -351,11 +448,11 @@ def detect(app: str, helper: str, hook: str, image: str, latest: str, role: str,
                           + ", ".join(selected["missing"]))
         else:
             installed = selected["version"]
-            available = _version(latest) or latest_release(os.environ.get("SHAZZZBOT_RELEASE_API", RELEASE_URL))
-            newer = available and installed and tuple(map(int, available[1:].split("."))) \
-                > tuple(map(int, installed[1:].split(".")))
-            status = (available + " available" if newer else "current" if available and installed
-                      else "latest unavailable")
+            available = _version(latest)
+            order = available and installed and (tuple(map(int, available[1:].split("."))),
+                                                 tuple(map(int, installed[1:].split("."))))
+            status = ("release unknown" if not order else available + " available" if order[0] > order[1]
+                      else "current" if order[0] == order[1] else "this setup.sh is " + available)
             report.update(state="installed",
                           summary=f"Shazzzbot: installed {installed or 'version unknown'} ({status})")
             report["current"] = available == installed and bool(installed) and _unchanged(selected) \

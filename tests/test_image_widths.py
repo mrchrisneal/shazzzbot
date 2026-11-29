@@ -4,7 +4,9 @@ from datetime import UTC
 import pytest
 from PIL import Image, ImageDraw
 
-from shazzzbot import charts, panel, sysimage, view
+from shazzzbot import charts, panel, sysimage, ups, view
+from shazzzbot.host import Snapshot
+from tests import test_speedtest
 
 
 def record_text(monkeypatch):
@@ -29,11 +31,15 @@ def worst_table():
             sysimage.Row("Load", "", spans=(("99.99 (1m)  ", charts.TEXT), (-75.0, charts.YELLOW),
                                             ("        99.99 (5m)  ", charts.TEXT), (0.0, charts.TEXT),
                                             ("        99.99 (15m)  ", charts.TEXT), (75.0, charts.GREEN))),
-            sysimage.Row("UPS", "100%  99h59m  On battery, Low battery, Replace battery", 1, charts.RED),
+            *[r for r in sysimage.rows(Snapshot(net_rx_bytes=int(999.9 * 1e12), net_tx_bytes=int(999.9 * 1e12)),
+                                       panel.DEFAULT_THRESHOLDS) if r.label == "Net total"],
+            sysimage.ups_row(ups.Reading(tuple(ups.STATUS), 100, 99 * 3600 + 59 * 60, 1000, 100000, True),
+                             panel.DEFAULT_THRESHOLDS, {"mode": "sec_timer", "value": 99 * 86400 + 23 * 3600}),
             sysimage.Row("Alerts", "", spans=((sysimage.DOT, charts.RED), ("123 critical  ", charts.TEXT),
                                               (sysimage.DOT, charts.YELLOW), ("456 warnings", charts.TEXT))),
             sysimage.Row("Tasks", "3 tasks running: Complete archive verification, Nightly array maintenance, "
                          "Scheduled remote backup", dot=panel.WARNING),
+            test_speedtest.worst(),
             sysimage.Row("Nodes", "2 nodes ok (~91ms)", note="(update available!)", dot=panel.WARNING)]
 
 
@@ -96,6 +102,23 @@ def test_history_without_wide_content_keeps_the_default_width():
     assert Image.open(io.BytesIO(charts.render([], 1800, now=123, tz=UTC))).width == charts.W
 
 
+def test_api_capacity_bars_fit_all_64_disks_and_keep_their_labels(monkeypatch):
+    names = [f"{i:02d}" + "W" * 9 for i in range(64)]
+    disks = [(name, 40.0, None, 90.0, 95.0) for name in names]
+    records = record_text(monkeypatch)
+    png = charts.disk_bars(disks, now=123, tz=UTC, wrap=True)
+    assert isinstance(png, view.Rendered)
+    with Image.open(io.BytesIO(png)) as image:
+        width = image.width
+        assert image.height == 8 * charts.DISK_H
+        assert width < charts.disk_width(disks, charts._fonts()[2])
+        assert all(0 <= box[0] <= box[2] <= width for _, _, _, box in records)
+    assert [text for _, text, _, _ in records if text in names] == names
+    assert sum(text == "Disk usage" for _, text, _, _ in records) == 1
+    with Image.open(io.BytesIO(png.draw(width + 100))) as wider:
+        assert wider.width == width + 100 and wider.height == 8 * charts.DISK_H
+
+
 @pytest.mark.parametrize("icon", ["", "github"])
 def test_combined_image_footer_widens_instead_of_shrinking_its_font(monkeypatch, icon):
     stream = io.BytesIO()
@@ -108,3 +131,25 @@ def test_combined_image_footer_widens_instead_of_shrinking_its_font(monkeypatch,
     assert all(box[0] >= view.FOOT_PAD and box[2] <= size[0] - view.FOOT_PAD for size, _, _, box in records)
     normal = Image.open(io.BytesIO(view.stack([stream.getvalue()], "Next images at 11:00 AM", icon)))
     assert normal.width == 800
+
+
+def test_worst_case_disk_icons_and_values_fit_without_changing_fonts(monkeypatch):
+    from shazzzbot import unraid
+    from tests.test_colour_dots import columns
+
+    records = record_text(monkeypatch)
+    a = unraid.build({}, {"nvme_appdata_mirror_pool_for_containers": {
+        "color": "red-off", "device": "nvme0n1", "temp": "999", "numErrors": "4294967295",
+        "fsSize": str(2**64), "fsFree": "0", "rotational": "0"}})
+    section = panel.array_section(a, io={"nvme0n1": (999.9, 999.9, 100)})
+    png = view.image(section)
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.width >= view.MIN_W
+    assert records and any(text == "999C" for _, text, _, _ in records)
+    assert all(box[2] <= width - 24 * view.K for (width, _), _, _, box in records)
+    text = view.text(section).description
+    rich = view.rich(section)
+    assert "999C" in text and "999C" in str(rich.to_dict())
+    assert all(columns(line) <= panel.WIDTH + 3 for line in text.splitlines()
+               if not line.startswith(("**", "```")))
+    assert len(rich) <= 6000 and all(len(field.value) <= 1024 for field in rich.fields)

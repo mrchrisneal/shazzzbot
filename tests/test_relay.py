@@ -5,19 +5,90 @@ import runpy
 import socket
 import ssl
 import sys
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from shazzzbot import health, panel, relay
+from shazzzbot import health, panel, relay, upgradegate
+from tests.test_upgradegate import GENERATION, proof
 
 DNS = {"svc.example.com": ["93.184.216.34"], "two.example.com": ["93.184.216.34", "2606:2800:220:1::1"],
        "lan.example.com": ["93.184.216.34", "198.18.0.5"], "loop.example.com": ["127.0.0.1"],
        "mapped.example.com": ["::ffff:100.64.0.1"]}
 WIRE = {"protocol": relay.PROTOCOL, "version": relay.__version__}
 PING = {"protocol": str(relay.PROTOCOL), "version": relay.__version__}
+
+
+def test_relay_trial_preserves_identity_and_refuses_probes_before_parsing(tmp_path, monkeypatch):
+    gate = upgradegate.Gate(GENERATION, tmp_path)
+    tmp_path.chmod(0o711)
+    with pytest.raises(SystemExit, match="existing relay key and TLS identity"):
+        relay.credentials(str(tmp_path), existing=True)
+    assert not list(tmp_path.iterdir())
+    key, cert, pkey, _ = relay.credentials(str(tmp_path))
+    assert relay.credentials(str(tmp_path), existing=True) == (key, cert, pkey, False)
+    probe = AsyncMock(return_value=(True, "ok", 1))
+    monkeypatch.setattr(relay, "run", probe)
+
+    async def exercise():
+        async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {key}"}) as http, \
+                TestServer(relay.app(key, ["example.com"], http, upgrade=gate)) as server:
+            async with http.get(server.make_url("/v1/ping"), params=PING) as response:
+                assert response.status == 200
+            async with http.post(server.make_url("/v1/probe"), data=b"invalid json") as response:
+                assert response.status == 503
+            probe.assert_not_awaited()
+            proof(tmp_path, "committed")
+            assert gate.committed()
+            gate.active = True
+            async with http.post(server.make_url("/v1/probe"), json={**WIRE, "targets": [{}]}) as response:
+                assert response.status == 200
+            probe.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("optional", ["missing", "unreadable"])
+def test_relay_resumes_committed_service_without_optional_marker(tmp_path, monkeypatch, caplog, restarted, optional):
+    tmp_path.chmod(0o711)
+    gate = upgradegate.Gate(GENERATION, tmp_path)
+    if optional == "unreadable":
+        (tmp_path / "admitted").symlink_to("committed")
+    if restarted:
+        proof(tmp_path, "committed")
+    monkeypatch.setattr(web.TCPSite, "start", AsyncMock())
+
+    async def exercise():
+        trial, normal = asyncio.Event(), asyncio.Event()
+        monkeypatch.setattr(health, "beat", lambda _every, *, trial=False: events[trial].set())
+        events = {False: normal, True: trial}
+        task = asyncio.create_task(relay.serve("k" * 32, ["example.com"], ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+                                               8443, upgrade=gate))
+        try:
+            if not restarted:
+                await asyncio.wait_for(trial.wait(), 2)
+                assert not gate.active and not normal.is_set()
+                proof(tmp_path, "committed")
+            await asyncio.wait_for(normal.wait(), 3)
+            assert gate.active and trial.is_set() is (not restarted)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
+    assert caplog.text.count("admission marker is unavailable") == 1
+
+
+async def check_replies(handler, check):
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handler)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http:
+        return await check(http, relay.Relay(str(server.make_url("")), "test-key", "00" * 32))
 
 
 @pytest.fixture
@@ -167,6 +238,24 @@ def test_guard_bans_locks_down_and_recovers(caplog):
     assert "lockdown: 30 refusals" in caplog.text and "lockdown over" in caplog.text
 
 
+def test_refusals_during_lockdown_do_not_extend_it_or_count_toward_another():
+    guard = relay.Guard()
+    for index in range(relay.SIEGE):
+        guard.failed(f"192.0.2.{index + 1}", 1)
+    deadline = guard.locked_until
+    assert deadline == 1 + relay.LOCKDOWN_FOR
+    known = "198.51.100.1"
+    guard.passed(known)
+    for _ in range(relay.SIEGE):
+        assert not guard.admits("198.51.100.2", deadline - 1)
+    assert guard.admits(known, deadline - 1)
+    guard.failed(known, deadline - 1)
+    assert guard.locked_until == deadline and guard.locked_refusals == relay.SIEGE + 1
+    assert guard.admits("198.51.100.2", deadline)
+    guard.failed("198.51.100.2", deadline)
+    assert not guard.locked_until and not guard.locked_refusals and list(guard.recent) == [deadline]
+
+
 def test_guard_forgets_old_entries():
     g = relay.Guard()
     for n in range(1025):
@@ -209,11 +298,11 @@ def test_probe_via_pins_the_certificate(tmp_path, caplog):
     with caplog.at_level(logging.ERROR, "shazzzbot.relay"):
         probes, pings = asyncio.run(go())
     assert probes == [(False, "not allowed", 0.0), None, None, None]
-    assert "does not match RELAY_FINGERPRINT" in caplog.text
+    assert "does not match its pinned fingerprint" in caplog.text
     assert [lv for lv, _, _, _ in pings] == [panel.FINE, panel.CRITICAL, panel.WARNING, panel.WARNING]
-    assert pings[0][1] > 0 and pings[0][2] == "" and "RELAY_FINGERPRINT" in pings[1][2]
+    assert pings[0][1] > 0 and pings[0][2] == "" and "pinned fingerprint" in pings[1][2]
     assert pings[0][3] == relay.__version__ and all(p[3] is None for p in pings[1:])
-    assert pings[2][2].startswith("unreachable (ClientResponseError")
+    assert pings[2][2] == "bad reply" and pings[3][2] == "unreachable"
 
 
 def test_any_relay_answers(monkeypatch):
@@ -258,7 +347,8 @@ def test_serve_beats_and_cleans_up(tmp_path):
         health.beat, relay.BEAT_EVERY = orig, every
 
 
-def test_main_prints_the_env_block_once(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("level", ["info", "debug"])
+def test_main_logs_connection_details_but_never_the_key_on_any_start(tmp_path, monkeypatch, caplog, level):
     started = []
 
     async def serve(key, allow, ctx, port):
@@ -266,13 +356,18 @@ def test_main_prints_the_env_block_once(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(relay, "serve", serve)
     monkeypatch.setenv("RELAY_DIR", str(tmp_path))
     monkeypatch.setenv("RELAY_ALLOW", "example.com")
-    with caplog.at_level(logging.INFO, "shazzzbot.relay"):
+    monkeypatch.setenv("LOG_LEVEL", level)
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
         relay.main()
         first = caplog.text
         caplog.clear()
         relay.main()
     key = (tmp_path / "api.key").read_text()
-    assert f"RELAY_KEY={key}" in first and "RELAY_FINGERPRINT=" in first and key not in caplog.text
+    assert "setup prints the pairing line" in first
+    assert "certificate SHA-256=" in first and "certificate SHA-256=" in caplog.text
+    assert str(tmp_path) in first and str(tmp_path) in caplog.text
+    assert key not in first and key not in caplog.text
+    assert "RELAY=" not in first + caplog.text
     assert started == [(key, ["example.com"], 8443)] * 2
 
 
@@ -283,44 +378,29 @@ def test_main_needs_an_allowlist(monkeypatch):
         runpy.run_module("shazzzbot.relay", run_name="__main__")
 
 
-def test_ask_and_open_ports(monkeypatch, caplog):
+def test_ask_and_open_ports(caplog):
     replies = []
 
-    class Resp:
-        def __init__(self, body):
-            self.body = body
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-        def raise_for_status(self):
-            pass
-
-        async def json(self):
-            return self.body
-
-    class Http:
-        def post(self, url, json, **_):
-            assert json["protocol"] == relay.PROTOCOL and json["version"] == relay.__version__
-            replies.append(json["targets"])
-            return Resp(body.pop(0))
-    r = relay.Relay("https://r", "k", "0" * 64)
     closed = [False, "closed", 0.0]
     body = [{**WIRE, "results": values} for values in
             ([[True, "1ms", 1.0], closed], [[True, "1ms", 1.0]],
              [closed, [False, "not public", 0.0]], [], [closed] * 64, [[True, "1ms", 1.0]])]
 
-    async def go():
-        return [await relay.open_ports(Http(), r, "x.example.com", [443, 22, 443]),
-                await relay.open_ports(Http(), r, "x.example.com", [1, 2]),
-                await relay.open_ports(Http(), r, "x.example.com", [1, 2]),
-                await relay.probe_via(Http(), r, "https://x/", ""),
-                await relay.open_ports(Http(), r, "x.example.com", list(range(1, 66)))]
+    async def reply(request):
+        payload = await request.json()
+        replies.append(payload.pop("targets"))
+        assert payload == WIRE
+        return web.json_response(body.pop(0))
+
+    async def check(http, r):
+        return [await relay.open_ports(http, r, "x.example.com", [443, 22, 443]),
+                await relay.open_ports(http, r, "x.example.com", [1, 2]),
+                await relay.open_ports(http, r, "x.example.com", [1, 2]),
+                await relay.probe_via(http, r, "https://x/", ""),
+                await relay.open_ports(http, r, "x.example.com", list(range(1, 66)))]
+
     with caplog.at_level(logging.WARNING, "shazzzbot.relay"):
-        assert asyncio.run(go()) == [[22], None, None, None, [65]]
+        assert asyncio.run(check_replies(reply, check)) == [[22], None, None, None, [65]]
     assert [len(t) for t in replies[-2:]] == [64, 1]
     assert replies[0] == [{"tcp": "[x.example.com]:22"}, {"tcp": "[x.example.com]:443"}]
     assert "add it to the relay's RELAY_ALLOW" in caplog.text
@@ -480,3 +560,227 @@ def test_wire_requires_an_object_and_accepts_different_release_versions():
     with pytest.raises(TypeError, match="invalid relay message"):
         relay.wire([])
     assert relay.wire({"protocol": relay.PROTOCOL, "version": "1.2.3"}) == "1.2.3"
+
+
+@pytest.mark.parametrize("value,level", [(None, "info"), ("DEBUG", "debug"), ("warning", "warning")])
+def test_main_applies_log_level(value, level, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(relay.logsetup, "configure", lambda lv, hours: seen.append((lv, hours)))
+
+    async def serve(*_):
+        pass
+    monkeypatch.setattr(relay, "serve", serve)
+    monkeypatch.setenv("RELAY_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAY_ALLOW", "example.com")
+    if value is None:
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("LOG_LEVEL", value)
+    relay.main()
+    assert seen == [(level, 0)]
+
+
+def test_main_rejects_a_bad_log_level_before_making_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELAY_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAY_ALLOW", "example.com")
+    monkeypatch.setenv("LOG_LEVEL", "loud")
+    with pytest.raises(SystemExit, match="LOG_LEVEL must be one of debug, info, warning, error"):
+        relay.main()
+    assert not list(tmp_path.iterdir())
+
+
+def test_run_logs_every_outcome_without_path_query_or_expect(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    async def ips(host):
+        if host == "private.example":
+            raise relay.Blocked("private address")
+        return ["93.184.216.34"]
+    monkeypatch.setattr(relay, "public_ips", ips)
+    monkeypatch.setattr(relay, "tcp", AsyncMock(return_value=(True, "open", 3.0)))
+    monkeypatch.setattr(relay.services, "probe", AsyncMock(return_value=(False, "HTTP 500", 7.0)))
+    allow = ["example.com", "private.example"]
+    targets = [{"url": "ftp://example.com/"}, {"url": "https://evil.example/p?token=abc"},
+               {"url": "https://private.example/"}, {"tcp": "example.com:22"},
+               {"url": "https://example.com/secret-path?k=v", "expect": "hidden-expect"},
+               {"tcp": "https://user:pw@host/private?token=secret:443"}]
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
+        for t in targets:
+            asyncio.run(relay.run(t, allow, None))
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("probe ")]
+    assert lines == ["probe url 'example.com': failed 'bad target' in 0ms",
+                     "probe url 'evil.example': failed 'not allowed' in 0ms",
+                     "probe url 'private.example': failed 'private address' in 0ms",
+                     "probe tcp 'example.com': ok 'open' in 3ms",
+                     "probe url 'example.com': failed 'HTTP 500' in 7ms",
+                     "probe tcp '': failed 'not allowed' in 0ms"]
+    assert not any(x in caplog.text for x in ("token", "secret", "hidden-expect", "/p", "pw"))
+
+
+def test_ask_failure_logs_only_the_host_and_error_class(caplog):
+    http = MagicMock()
+    http.post.side_effect = aiohttp.ClientConnectionError("evil\ninjected")
+    r = relay.Relay("https://user:pw@relay.example:8443/x?k=1", "k" * 32, "00" * 32)
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
+        assert asyncio.run(relay.ask(http, r, [{"tcp": "example.com:22"}])) is None
+    assert "relay 'relay.example' unreachable: ClientConnectionError" in caplog.text
+    assert not any(x in caplog.text for x in ("pw", "injected", "k=1", "/x"))
+    assert relay.hostname("https://[bad") == ""
+
+
+def test_ask_logs_status_and_a_result_count_mismatch(caplog):
+    replies = iter([web.Response(status=403, text="private-response"), web.json_response({**WIRE, "results": []})])
+
+    async def reply(_):
+        return next(replies)
+
+    async def check(http, r):
+        for _ in range(2):
+            assert await relay.ask(http, r, [{"tcp": "a:1"}]) is None
+
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
+        asyncio.run(check_replies(reply, check))
+    assert "relay reply refused: HTTP 403" in caplog.text
+    assert caplog.text.count("relay bad probe reply: ValueError") == 2
+    assert "private-response" not in caplog.text and "test-key" not in caplog.text
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "1.0.1"])
+def test_clients_accept_released_protocol_one_replies(version):
+    async def reply(request):
+        body = {"protocol": 1, "version": version}
+        if request.method == "GET":
+            return web.json_response({**body, "ok": True})
+        return web.json_response({**body, "results": [[True, "CF wall", 3.0], [False, "HTTP 503", 2.1]],
+                                  "extra": True})
+
+    async def check(http, r):
+        level, _, why, found = await relay.ping(http, r)
+        assert (level, why, found) == (panel.FINE, "", version)
+        assert await relay.ask(http, r, [{}, {}]) == [(True, "CF wall", 3.0), (False, "HTTP 503", 2.1)]
+
+    asyncio.run(check_replies(reply, check))
+
+
+def test_real_relay_handles_empty_and_full_batches_and_a_service_redirect(monkeypatch):
+    key = "k" * 43
+
+    async def public(_):
+        return ["192.0.2.1"]
+
+    async def redirect(_):
+        return web.Response(status=302, headers={"Location": "/not-probed"})
+
+    async def run():
+        service = web.Application()
+        service.router.add_get("/", redirect)
+        async with TestServer(service) as origin, aiohttp.ClientSession() as http, \
+                TestServer(relay.app(key, ["127.0.0.1"], http)) as server:
+            r = relay.Relay(str(server.make_url("")), key, "00" * 32)
+            assert await relay.ask(http, r, []) == []
+            targets = [{"url": str(origin.make_url("/"))}] + [{"tcp": "denied.example:22"}] * (relay.MAX_TARGETS - 1)
+            got = await relay.ask(http, r, targets)
+            assert got is not None and got[0][0] and got[0][1].endswith("ms")
+            assert got[1:] == [(False, "not allowed", 0.0)] * (relay.MAX_TARGETS - 1)
+
+    monkeypatch.setattr(relay, "public_ips", public)
+    asyncio.run(run())
+
+
+def test_clients_do_not_follow_redirects():
+    seen = []
+
+    async def reply(request):
+        seen.append((request.method, request.path))
+        return web.Response(status=307, headers={"Location": "/unexpected"})
+
+    async def check(http, r):
+        assert await relay.ask(http, r, []) is None
+        assert await relay.ping(http, r) == (panel.WARNING, 0.0, "bad reply", None)
+
+    asyncio.run(check_replies(reply, check))
+    assert seen == [("POST", "/v1/probe"), ("GET", "/v1/ping")]
+
+
+@pytest.mark.parametrize("rows", [
+    None, {}, [], [[True, "1ms"]], [[True, "1ms", 1, "extra"]],
+    [["true", "1ms", 1]], [[True, 1, 1]], [[True, "1ms", True]], [[True, "1ms", "1"]],
+    [[True, "1ms", -1]], [[True, "1ms", float("nan")]], [[True, "1ms", float("inf")]], [[True, "1ms", 10**400]],
+])
+def test_probe_refuses_invalid_rows(rows):
+    async def reply(_):
+        return web.json_response({**WIRE, "results": rows})
+
+    async def check(http, r):
+        assert await relay.ask(http, r, [{}]) is None
+
+    asyncio.run(check_replies(reply, check))
+
+
+@pytest.mark.parametrize("shape", ["declared", "chunked", "malformed", "wrong-type", "recursion"])
+def test_clients_refuse_unusable_bodies(shape, caplog, monkeypatch):
+    if shape == "recursion":
+        def too_deep(_):
+            raise RecursionError("private-response")
+
+        monkeypatch.setattr(relay.json, "loads", too_deep)
+
+    async def reply(request):
+        doc = json.dumps({**WIRE, "ok": True, "results": []}).encode()
+        if shape == "malformed":
+            return web.Response(body=doc[:-1] + b"private-response", content_type="application/json")
+        if shape in ("wrong-type", "recursion"):
+            content_type = "application/custom+json" if shape == "wrong-type" else "application/json"
+            return web.Response(body=doc, content_type=content_type)
+        limit = relay.PING_REPLY_LIMIT if request.method == "GET" else relay.PROBE_REPLY_LIMIT
+        whitespace = b" " * (limit + 1 - len(doc))
+        if shape == "declared":
+            return web.Response(body=doc + whitespace, content_type="application/json")
+        resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        await resp.write(doc)
+        await resp.write(whitespace)
+        return resp
+
+    async def check(http, r):
+        assert await relay.ask(http, r, []) is None
+        assert await relay.ping(http, r) == (panel.WARNING, 0.0, "bad reply", None)
+
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
+        asyncio.run(check_replies(reply, check))
+    assert "relay bad ping reply:" in caplog.text and "relay bad probe reply:" in caplog.text
+    assert "private-response" not in caplog.text and "test-key" not in caplog.text
+
+
+def test_clients_keep_cancellation_and_hide_transport_details(caplog):
+    http = MagicMock()
+    for method in (http.get, http.post):
+        method.return_value.__aenter__ = AsyncMock(side_effect=asyncio.CancelledError)
+    r = relay.Relay("https://relay.example", "test-key", "00" * 32)
+
+    async def check():
+        with pytest.raises(asyncio.CancelledError):
+            await relay.ping(http, r)
+        with pytest.raises(asyncio.CancelledError):
+            await relay.ask(http, r, [])
+        http.get.side_effect = aiohttp.ClientConnectionError("private-response test-key")
+        assert await relay.ping(http, r) == (panel.WARNING, 0.0, "unreachable", None)
+
+    with caplog.at_level(logging.DEBUG, "shazzzbot.relay"):
+        asyncio.run(check())
+    assert "relay ping unreachable: ClientConnectionError" in caplog.text
+    assert "private-response" not in caplog.text and "test-key" not in caplog.text
+
+
+def test_copied_relay_credentials_refuse_an_exposed_private_key(tmp_path):
+    for name, content in {"api.key": "a" * 32, "cert.pem": "test cert", "key.pem": "test key"}.items():
+        path = tmp_path / name
+        path.write_text(content)
+        path.chmod(0o644 if name == "cert.pem" else 0o600)
+    private = tmp_path / "key.pem"
+    private.chmod(0o644)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    with pytest.raises(SystemExit, match=r"^The data generation needs the existing relay key and TLS identity$"):
+        relay.credentials(str(tmp_path), existing=True)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    assert private.stat().st_mode & 0o777 == 0o644

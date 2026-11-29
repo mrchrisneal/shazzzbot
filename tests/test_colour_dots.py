@@ -41,7 +41,7 @@ def assert_both_modes(section):
     assert_colour_markers(text.description or "")
     assert_colour_markers(embed.description or "")
     for field in embed.fields:
-        assert_colour_markers(field.value)
+        assert_colour_markers(field.name + "\n" + field.value)
     assert all(len(visible(line)) <= panel.WIDTH + 3 for line in (text.description or "").splitlines()
                if not line.startswith(("**", "```")))
     assert len(embed.fields) <= 25 and len(embed) <= 6000
@@ -78,11 +78,12 @@ def test_worst_case_real_sections_always_pair_colours_with_level_dots(monkeypatc
 def test_running_dot_leads_the_parent_value_and_the_last_note_stays_under_the_name(monkeypatch):
     monkeypatch.setattr(jobs, "datetime", Frozen)
     array = unraid.Array("host", "7", "STARTED", False,
-                         unraid.Parity("check", True, False, 61, 0, int(NOW.timestamp()) - 9 * 3600 - 25 * 60, 0, 0, 0))
+                         unraid.Parity("check P", True, False, 61, 0, int(NOW.timestamp()) - 9 * 3600 - 25 * 60,
+                                       0, 0, 0))
     section = jobs.tasks_section({"generated": NOW.timestamp()}, array, TZ, [], {}, last={"Parity check": 7200})
     text, embed = assert_both_modes(section)
     lines = [visible(line) for line in text.description.splitlines()]
-    main = next(line for line in lines if "Parity - 61% done" in line)
+    main = next(line for line in lines if "Parity check - 61% done" in line)
     note = next(line for line in lines if "Last took" in line)
     assert main.startswith(panel.WARN + " 9h25m") and main.count(panel.WARN) == 1
     assert panel.WARN not in note
@@ -244,14 +245,14 @@ def test_explicit_icon_severity_raises_the_single_parent_marker():
     assert rich.fields[0].value.startswith(panel.CRIT)
 
 
-def test_optional_fine_dots_lead_values_when_the_table_has_status(monkeypatch):
+def test_optional_fine_dots_lead_values_when_the_table_has_status():
     from shazzzbot.glyphs import GREEN
 
-    monkeypatch.setattr(panel, "SLOT", (GREEN, panel.WARN, panel.CRIT))
     part = panel.Part([(panel.FINE, ("Name", "Value")), (panel.FINE, ("Metric", "12%")),
                        (panel.WARNING, ("Warning", "90%"))], heads=True)
     section = panel.Section("fine", "Fine", [part], note="A note")
-    text = view.text(section).description
+    with panel.healthy_glyph(True):
+        text = view.text(section).description
     assert text.startswith("A note\n")
     lines = [line for line in text.splitlines() if not line.startswith("```")]
     assert next(line for line in lines if "Name" in line).startswith(GREEN + " ")
@@ -284,3 +285,21 @@ def test_aggregate_tile_status_does_not_colour_explicitly_fine_metric_rows():
     assert field.name == panel.CRIT + " disk1"
     assert panel.CRIT not in field.value and panel.WARN not in field.value
     assert "31C" in field.value and "20%" in field.value
+
+
+def test_only_disk_status_dots_can_replace_an_unrelated_value_severity():
+    from shazzzbot import glyphs
+
+    a = unraid.build({}, {"disk1": {"color": "green-on", "numErrors": "1", "temp": "40",
+                                     "fsSize": "100", "fsFree": "1"}})
+    section = panel.array_section(a)
+    line = next(line for line in view.text(section).description.splitlines() if "disk1" in line)
+    assert line.startswith(glyphs.GREEN + " ") and panel.CRIT not in line
+    assert panel.CRITICAL in view._ansi_levels(line)
+    field = next(field for field in view.rich(section).fields if "disk1" in field.name)
+    assert field.name == glyphs.GREEN + " disk1" and panel.CRIT not in field.value
+    assert panel.CRITICAL in view._ansi_levels(field.value)
+    assert re.search(r"(?m)^Used:\s+\x1b\[", field.value)
+    ordinary = panel.Section("other", "Other", [panel.Part([(panel.CRITICAL, ("disk1", "1"))], marks=[(0, 2)])])
+    assert_colour_markers(view.text(ordinary).description)
+    assert next(line for line in view.text(ordinary).description.splitlines() if "disk1" in line).startswith(panel.CRIT)

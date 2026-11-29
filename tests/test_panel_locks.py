@@ -8,15 +8,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from shazzzbot import board_delivery, delivery, jellyfin, panel, view
+from shazzzbot import board_delivery, delivery, jellyfin, panel, panelwork, view
 from shazzzbot import bot as B
 from shazzzbot.config import IMAGE_FLOOR, Output
 from shazzzbot.host import Snapshot
+from tests.botkit import GUILD, PANEL, channel, edited, make_bot, with_array
 from tests.test_board_delivery import setup
-from tests.test_bot import GUILD, PANEL, channel, edited, make_bot, with_array
 
 
-@pytest.mark.parametrize("blocked", ["helper", "issues", "jellyfin", "release"])
+@pytest.mark.parametrize("blocked", ["helper", "vms", "issues", "jellyfin", "release"])
 def test_network_collection_does_not_hold_the_panel_lock(tmp_path, monkeypatch, blocked):
     bot = make_bot(tmp_path, jellyfin_url="http://jellyfin")
     bot.http_session = MagicMock()
@@ -37,7 +37,8 @@ def test_network_collection_does_not_hold_the_panel_lock(tmp_path, monkeypatch, 
             return call
 
         monkeypatch.setattr(bot, "_read_tasks", check("helper", None))
-        monkeypatch.setattr(bot, "_read_ups_shutdown", check("ups", {}))
+        monkeypatch.setattr(panelwork, "_read_ups_shutdown", check("ups", {}))
+        monkeypatch.setattr(bot, "_read_vms", check("vms", None))
         monkeypatch.setattr(bot, "_issues", check("issues", []))
         monkeypatch.setattr(jellyfin, "streams", check("jellyfin", Counter()))
         monkeypatch.setattr(bot, "_check_release", check("release", None))
@@ -53,7 +54,7 @@ def test_network_collection_does_not_hold_the_panel_lock(tmp_path, monkeypatch, 
             await task
 
     asyncio.run(run())
-    assert {"helper", "ups", "issues", "jellyfin", "release"} <= set(checked)
+    assert {"helper", "ups", "vms", "issues", "jellyfin", "release"} <= set(checked)
 
 
 def test_discord_send_fetch_edit_and_delete_run_outside_the_panel_lock(tmp_path, monkeypatch):
@@ -263,6 +264,17 @@ def test_private_status_does_not_draw_while_a_media_send_is_running(tmp_path):
     asyncio.run(run())
 
 
+def test_system_hides_unknown_array_name_and_version(tmp_path, monkeypatch):
+    with_array(tmp_path)
+    bot = make_bot(tmp_path)
+    arr = panelwork.unraid.read(bot.cfg.emhttp)
+    arr.name = arr.version = None
+    monkeypatch.setattr(panelwork.unraid, "read", lambda _path: arr)
+    asyncio.run(bot.collect())
+    assert bot.array is arr
+    assert {"Hostname", "OS"}.isdisjoint(row.label for row in bot._system)
+
+
 def test_images_use_their_captured_snapshot_after_a_new_collection(tmp_path, monkeypatch):
     bot = make_bot(tmp_path)
     with_array(tmp_path)
@@ -295,7 +307,7 @@ def test_images_use_their_captured_snapshot_after_a_new_collection(tmp_path, mon
     rendered = asyncio.run(bot.draw_images(bot.main, 300))
     assert rendered == [("system.png", b"system|bars"), ("history.png", b"history")]
     system.assert_called_once_with(list(first.system), 300, first.tz, first.status)
-    bars.assert_called_once_with(list(first.disks), 300, first.tz)
+    bars.assert_called_once_with(list(first.disks), 300, first.tz, wrap=False)
     history.assert_called_once_with(list(first.samples), first.window, 300, first.tz, gap=first.gap)
     release.assert_not_awaited()
 
@@ -511,3 +523,34 @@ def test_slow_media_upload_never_overlaps_another_channel_upload(tmp_path, monke
                    for embed in payload["embeds"])
 
     asyncio.run(run())
+
+
+def test_refresh_gate_stops_a_queued_board_after_its_lock_wait(tmp_path, monkeypatch):
+    bot, main, _posts = setup(tmp_path, monkeypatch, [100])
+    calls = []
+
+    async def gate():
+        calls.append(len(calls))
+        return len(calls) == 1
+
+    async def run():
+        board = bot.boards[0]
+        await board.lock.acquire()
+        task = asyncio.create_task(bot.refresh(force_images=True, gate=gate))
+        await asyncio.sleep(0.05)
+        assert calls == [0] and not task.done()
+        board.lock.release()
+        await asyncio.wait_for(task, 5)
+        assert not board.lock.locked()
+
+    asyncio.run(run())
+    assert calls == [0, 1]
+    main.send.assert_not_awaited()
+    main.fetch_message.assert_not_awaited()
+
+
+def test_refresh_gate_refusal_before_boards_changes_nothing(tmp_path, monkeypatch):
+    bot, main, _posts = setup(tmp_path, monkeypatch, [100])
+    asyncio.run(bot.refresh(force_images=True, gate=AsyncMock(return_value=False)))
+    main.send.assert_not_awaited()
+    assert all(not board.lock.locked() for board in bot.boards)

@@ -22,7 +22,7 @@ body:
     attributes:
       label: Shazzzbot version
       description: Run `/about` in Discord, or read the footer of the status panel.
-      placeholder: 1.0.0
+      placeholder: 1.1.0
     validations:
       required: true
   - type: input

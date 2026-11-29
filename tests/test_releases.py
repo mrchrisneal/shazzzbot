@@ -141,3 +141,16 @@ def test_retry_after_invalid_calendar_date_is_ignored():
 def test_retry_after_http_date_without_zone_uses_utc():
     now = datetime(2026, 11, 1, tzinfo=UTC).timestamp()
     assert releases.retry_after("Sun, 01 Nov 2026 00:01:00", now) == 60
+
+
+def test_an_unchanged_release_is_revalidated_with_its_etag(monkeypatch):
+    monkeypatch.setattr(releases, "_cached", {})
+    result, http = fetch(Response({"tag_name": "v1.2.3"}, headers={"ETag": 'W/"one"'}))
+    assert result == releases.Check("v1.2.3", None) and http.get.call_args.kwargs == {"headers": {}}
+    result, http = fetch(Response(status=304, body=b""))
+    assert result == releases.Check("v1.2.3", None)
+    assert http.get.call_args.kwargs == {"headers": {"If-None-Match": 'W/"one"'}}
+    fetch(Response({"tag_name": "v1.2.4"}))
+    assert fetch(Response(status=304, body=b""))[1].get.call_args.kwargs == {"headers": {}}
+    monkeypatch.setattr(releases, "_cached", {})
+    assert fetch(Response(status=304, body=b""))[0].error == "HTTP 304"

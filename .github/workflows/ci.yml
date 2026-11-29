@@ -1,27 +1,22 @@
-# Checks for every push and pull request on GitHub, on GitHub-hosted runners only.
+# The release gate: run only when release.yml calls it for a v* tag, on GitHub-hosted runners.
 name: ci
 
 on:
-  push:
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   check:
     if: ${{ startsWith(github.server_url, 'https://github.com') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
       - name: Install
@@ -32,7 +27,7 @@ jobs:
         run: ruff check --no-cache .
       - name: Security lint
         run: bandit -q -c .bandit.yaml -r shazzzbot
-      - name: Tests with the coverage floor
+      - name: Tests with a coverage report
         run: |
           set -e
           ./test.sh --cov --cov-report=term

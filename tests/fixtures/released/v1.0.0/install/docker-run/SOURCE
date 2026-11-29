@@ -1,0 +1,223 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--role",
+    "bot",
+    "--method",
+    "docker-run",
+    "--no-helper",
+    "--unattended",
+    "--version",
+    "v1.0.0"
+  ],
+  "entries": [
+    {
+      "path": "/capture/install/docker-run/access_shazzzbot",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "cebae52df434648ab47c8bf9da024eab6dc82238a087c3e6a5a742ef62aeeeb2"
+    },
+    {
+      "path": "/capture/install/docker-run/access_shazzzbot-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a3a10d9c7bdfe981b30f74c39218575f1927efd2eee4bdad2cc195d26967fce0"
+    },
+    {
+      "path": "/capture/install/docker-run/app",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/app/.env",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f54119da52039285a6d0fcb7f226a01f5a09f2d814c832120a62f3ec17e852c2"
+    },
+    {
+      "path": "/capture/install/docker-run/app/.setup-identity",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "123ffbbac173abbce97bb30e147bdb85b3f4e5f89d1250247ca292142d456ee8"
+    },
+    {
+      "path": "/capture/install/docker-run/app/.setup-state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "b420af88bdc2b2c16632d0de37bad61b576e9f81f32f9453111fd3e802bb542f"
+    },
+    {
+      "path": "/capture/install/docker-run/app/config.toml",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "fa38edb76b998e41e250b2f08440f22c7e6ef5883d0466caf257828bd309ef0e"
+    },
+    {
+      "path": "/capture/install/docker-run/app/data",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/app/docker-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/app/docker-proxy/haproxy.cfg",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "3a95bfe9cbd5f94799eb49440f36aab793bb555c393bd64bb275588760c6459b"
+    },
+    {
+      "path": "/capture/install/docker-run/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/backups/20261127-194919.9f317b12c58d",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/backups/20261127-194919.9f317b12c58d/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5f6906b85b51626e122faf4ab747a072d6821f35116e7eb4c91268009f1dc412"
+    },
+    {
+      "path": "/capture/install/docker-run/backups/install-identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "de83c3854b6a3459d8f42b51a106ce18e281124d0e8cc47bb15c88a5dbe5b28c"
+    },
+    {
+      "path": "/capture/install/docker-run/backups/wizard-answers.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "bd0c67bac7203ad794cb8bbc216ec38a552d3aa778fac71eb41cccc66012260f"
+    },
+    {
+      "path": "/capture/install/docker-run/ids",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/docker-run/ids/28a80841c004730952b8d7b7f0d030526bbee90b41fccd78787a7f31735bb170",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a1a3b534be76a92701b4199adad8d745f4e898f655ab8b5755e991a9e68b4964"
+    },
+    {
+      "path": "/capture/install/docker-run/ids/a0d85c0a01eda6f6f914f2994ed51d1ff43a344d42ea2d7f9e61fac858c89672",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "80d128aa093fd6ba8ef14072c1449c0b1316a6b668992277f100a1a7e2c5aba5"
+    },
+    {
+      "path": "/capture/install/docker-run/image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/docker-run/image-pin",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "878dfc2f53d03a3cf74f65b8951f8d47f16f13655f4f3fcc208509247652d1cf"
+    },
+    {
+      "path": "/capture/install/docker-run/image_28a80841c004730952b8d7b7f0d030526bbee90b41fccd78787a7f31735bb170",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/docker-run/image_a0d85c0a01eda6f6f914f2994ed51d1ff43a344d42ea2d7f9e61fac858c89672",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/docker-run/net",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/docker-run/net-owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "c4ea03b8052385c2996f082c39359e8f587f58feeac872388542aad30da37c67"
+    },
+    {
+      "path": "/capture/install/docker-run/owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "c4ea03b8052385c2996f082c39359e8f587f58feeac872388542aad30da37c67"
+    },
+    {
+      "path": "/capture/install/docker-run/run_shazzzbot",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/docker-run/run_shazzzbot-proxy",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/docker-run/running-image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "839d5710e759055555f4cddc6f932137c2ec31dc6ebbcc285acc87a96ecbafc4"
+    },
+    {
+      "path": "/capture/install/docker-run/runtime_28a80841c004730952b8d7b7f0d030526bbee90b41fccd78787a7f31735bb170",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "28577a719aa0e98c6be41d2ac4360bc85fbc39bec9a1167be30f4d9ed4575639"
+    },
+    {
+      "path": "/capture/install/docker-run/runtime_a0d85c0a01eda6f6f914f2994ed51d1ff43a344d42ea2d7f9e61fac858c89672",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "d258257a357f17b1f317f7ceeae49872e03de16149b1cefcaf87184d63ce5656"
+    }
+  ]
+}

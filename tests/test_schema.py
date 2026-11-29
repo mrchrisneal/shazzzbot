@@ -8,7 +8,7 @@ from shazzzbot import config, previewcfg, schema
 
 
 def test_schema_names_cover_every_config_and_output_setting():
-    internal = {"token", "jellyfin_key", "relays"}
+    internal = {"token", "jellyfin_key", "speedtest_key", "speedtest_run_key", "relays"}
     tables = {table for table, _ in config.PATHS.values()} - {"tasks"}
     flat = {name for name in schema.names() if name not in tables} | set(config.PATHS)
     assert flat == {field.name for field in fields(config.Config)} - internal
@@ -29,6 +29,17 @@ def test_names_and_defaults_are_complete_isolated_and_toml_shaped():
         schema.default("config", "guild_id")
 
 
+def test_cleanup_hours_has_one_schema_default_and_explicit_bounds():
+    field = schema.SCHEMAS["config"]["cleanup_hours"]
+    assert schema.default("config", "cleanup_hours") == 0
+    assert field.minimum == 0 and field.maximum == 336 and field.unit == "hours"
+    for value in (0, 24, 336):
+        schema.validate_field("config", "cleanup_hours", value, "cleanup_hours")
+    for value in (-1, 337, True, False, 1.5, "24"):
+        with pytest.raises(SystemExit, match="cleanup_hours"):
+            schema.validate_field("config", "cleanup_hours", value, "cleanup_hours")
+
+
 @pytest.mark.parametrize("provider", ["forgejo", "github"])
 def test_provider_defaults_are_valid_and_independent(provider):
     values = schema.defaults("forges")
@@ -37,7 +48,7 @@ def test_provider_defaults_are_valid_and_independent(provider):
         values[key] = schema.default("forges", key, discriminator=provider)
     schema.validate("forges", values)
     assert values["name"] == ("Forgejo" if provider == "forgejo" else "GitHub")
-    assert ("runners" in values["show"]) == (provider == "forgejo")
+    assert ("jobs" in values["show"]) == ("vitals" in values["show"]) == (provider == "forgejo")
     values["show"].clear()
     assert schema.default("forges", "show", discriminator=provider)
 
@@ -52,7 +63,7 @@ def test_all_config_defaults_validate_and_load(tmp_path, monkeypatch):
     path.write_text(previewcfg.dumps(values) + "\n[[outputs]]\nchannel = 2\n")
     monkeypatch.setenv("DISCORD_TOKEN", "fixture")
     for key in list(os.environ):
-        if key.startswith("RELAY_"):
+        if key == "RELAY" or key.startswith("RELAY_"):
             monkeypatch.delenv(key)
     cfg = config.load(str(path))
     assert cfg.outputs[0].channel == outputs[0]["channel"]
@@ -91,7 +102,7 @@ def test_unknown_names_fail_with_path_and_available_hint(section, values, path, 
     ("config", [], "expected a table"), ("config", {}, "missing required setting config_format"),
     ("outputs", {}, "missing required setting channel"),
     ("helper", {"socket": "/run/helper.sock", "key_env": "bad name"}, "expected string"),
-    ("config", {"config_format": 1, "guild_id": 1, "outputs": [{"channel": 2}],
+    ("config", {"config_format": 2, "guild_id": 1, "outputs": [{"channel": 2}],
                 "tasks": {"long_runnning_minutes": 1}}, "did you mean"),
 ])
 def test_validation_reports_structural_and_nested_errors(section, raw, message):

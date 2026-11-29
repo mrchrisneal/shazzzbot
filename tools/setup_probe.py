@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 
 EMHTTP = Path("/var/local/emhttp")
 LOCALTIME = Path("/etc/localtime")
+CA_PAGE = Path("/usr/local/emhttp/plugins/community.applications/Apps.page")
+GROUP = Path("/etc/group")
 TIMEOUT = 3
 MAX_RUN = 1024 * 1024
 MAX_READ = 64 * 1024
@@ -223,6 +225,41 @@ def netdata(host_ip: str | None) -> str | None:
     return f"http://{host_ip}:{NETDATA_PORT}" if isinstance(body, dict) and "alarms" in body else None
 
 
+def _bounded_text(path: Path) -> str:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_RUN + 1)
+        return data.decode() if len(data) <= MAX_RUN else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
+def webgui(host_ip: str | None) -> str | None:
+    ip = valid_ip(host_ip)
+    if not ip:
+        return None
+    values = {}
+    for line in _bounded_text(EMHTTP / "var.ini").splitlines():
+        if match := re.fullmatch(r'(USE_SSL|PORT|PORTSSL)="([^"\r\n]*)"', line):
+            values[match[1]] = match[2]
+    modes = {"no": ("http", "PORT", 80), "yes": ("https", "PORTSSL", 443)}
+    if values.get("USE_SSL") not in modes:
+        return None
+    scheme, key, default = modes[values["USE_SSL"]]
+    port = values.get(key, "")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        return None
+    return f"{scheme}://{ip}" + (f":{int(port)}" if int(port) != default else "")
+
+
+def docker_gid() -> str | None:
+    for line in _bounded_text(GROUP).splitlines():
+        fields = line.split(":")
+        if len(fields) == 4 and fields[0] == "docker" and re.fullmatch(r"[0-9]+", fields[2]):
+            return fields[2]
+    return None
+
+
 def jellyfin(rows: list[Row], host_ip: str | None) -> str | None:
     row = next((row for row in rows if "jellyfin" in row["image"].lower()), None)
     if row is None:
@@ -268,7 +305,8 @@ def probe() -> dict[str, object]:
     ip = host_ip()
     rows = containers(ip)
     found: dict[str, object] = {"host_ip": ip, "timezone": timezone(), "containers": rows,
-                                "netdata": netdata(ip), "jellyfin": jellyfin(rows or [], ip), "ups": ups(ip)}
+                                "netdata": netdata(ip), "webgui": webgui(ip), "ca": CA_PAGE.is_file(),
+                                "docker_gid": docker_gid(), "jellyfin": jellyfin(rows or [], ip), "ups": ups(ip)}
     return {key: value for key, value in found.items() if value is not None}
 
 

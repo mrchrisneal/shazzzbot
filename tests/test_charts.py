@@ -1,5 +1,6 @@
 import io
 import logging
+import math
 import sqlite3
 import time
 from unittest.mock import MagicMock, patch
@@ -12,6 +13,19 @@ from shazzzbot import charts
 from shazzzbot.host import Snapshot
 
 
+def test_unknown_snapshot_values_make_per_series_gaps_without_erasing_measured_zero(tmp_path):
+    history = charts.History(str(tmp_path / "history.db"), 60)
+    try:
+        snap = Snapshot.unavailable()
+        snap.cpu_pct = 0
+        snap.net_tx_mbps = 2
+        sample = history.add(snap, t=1)
+        assert len(sample) == 7 and sample[0] == 1 and sample[1] == 0 and sample[6] == 2
+        assert all(math.isnan(sample[index]) for index in (2, 3, 4, 5))
+    finally:
+        history.close()
+
+
 def test_parse_span_bounds():
     assert charts.parse_span("5m") == 300 and charts.parse_span(" 24H ") == 86400 and charts.parse_span("90m") == 5400
     assert charts.parse_span("3d") == 3 * 86400 and charts.parse_span("168h") == charts.MAX_WINDOW
@@ -22,7 +36,18 @@ def test_parse_span_bounds():
 
 def test_columns_keep_peaks_and_skip_old():
     s = [(0.0, 1.0), (2.0, 9.0), (3.0, 2.0), (6.0, 4.0), (-50.0, 99.0)]
-    assert charts._columns(s, 1, 0.0, 10, 2) == [9.0, 4.0]
+    assert list(charts._columns(s, 1, 0.0, 10, 2)) == [{0: 9.0, 1: 4.0}]
+
+
+def test_plot_breaks_one_series_at_a_gap_inside_the_same_pixel_column():
+    samples = [(1, 1, 1), (4.1, 2, 2), (4.3, math.nan, 3), (4.8, 8, 8), (9, 9, 9)]
+    draw = MagicMock()
+    charts.plot(draw, (0, 0, 10, 10), samples, 1, 0, 10, 10, charts.BLUE)
+    assert [call.args[0] for call in draw.line.call_args_list] == [
+        [(1, 9), (4, 8)], [(4, 2), (9, 1)]]
+    draw.reset_mock()
+    charts.plot(draw, (0, 0, 10, 10), samples, 2, 0, 10, 10, charts.BLUE)
+    draw.line.assert_called_once()
 
 
 def test_render_24h_is_small_png():
@@ -126,6 +151,25 @@ def test_history_keeps_only_its_span_in_memory_and_on_disk(tmp_path):
     assert [r[0] for r in h.samples] == [1200.0] and list(h.samples[0]) == [1200.0, 1.0, 0.0, 0, 0, 0, 0, 2.0, 3.0]
     assert h._db.execute("SELECT t FROM samples").fetchall() == [(1200.0,)]
     h.close()
+
+
+def test_counter_reset_records_nan_and_keeps_it_through_a_restart(tmp_path):
+    path = str(tmp_path / "h.db")
+    h = charts.History(path, keep=100)
+    h.store(h.add(Snapshot()))
+    reset = Snapshot(cpu_pct=5, disk_io_unmeasured=["sda"], net_rx_mbps=1, net_tx_mbps=2)
+    row = h.add(reset, t=h.samples[0][0] + 1)
+    h.store(row)
+    h.close()
+
+    assert math.isnan(row[3]) and math.isnan(row[4])
+    assert list(row[1:3]) == [5, 0] and list(row[5:]) == [1, 2]
+    reopened = charts.History(path, keep=100)
+    try:
+        assert list(reopened.samples[0][3:5]) == [0, 0]
+        assert reopened.samples[1].tobytes() == row.tobytes()
+    finally:
+        reopened.close()
 
 
 def test_history_skips_malformed_rows_and_moves_a_corrupt_file_aside(tmp_path, caplog):
@@ -240,6 +284,20 @@ def test_history_embed_is_a_grid_with_units_after_values():
     assert all(any(0x2800 < ord(ch) <= 0x28ff for ch in f.value) for f in fields)
 
 
+def test_latest_gap_fits_in_text_and_rich_history():
+    from shazzzbot import panel, view
+
+    rows = [(290, 19, 75, 1e12, 1e12, 80, 120), (300, 19, 75, math.nan, math.nan, 80, 120)]
+    section = charts.section(rows, 300, now=300)
+    description = view.text(section).description
+    lines = [line for line in description.splitlines() if line.startswith(("Read", "Write"))]
+    assert [line.split()[:2] for line in lines] == [["Read", "-"], ["Write", "-"]]
+    assert all(len(line) <= panel.WIDTH + 3 for line in description.splitlines())
+    fields = {f.name: f.value.splitlines() for f in view.rich(section).fields}
+    assert fields["Disk read"][0] == fields["Disk write"][0] == "-"
+    assert fields["CPU"][0] == "**19%**"
+
+
 def test_history_section_empty_window_excludes_old_and_future_samples():
     from shazzzbot import view
     from shazzzbot.glyphs import NO_DATA
@@ -316,6 +374,38 @@ def test_history_image_labels_measurements_and_keeps_core_identifiers_unitless(m
     assert {"avg 9.0%", "69.0%", "R 27.0 MB/s", "W 48.0 MB/s", "DL 80.0 Mbps", "UL 120.0 Mbps"} <= set(labels)
     assert {"100%", "50 MB/s", "200 Mbps", "1", "2"} <= set(labels)
     assert {value for value in labels if value.replace(".", "").isdigit()} == {"1", "2"}
+
+
+def test_history_image_scales_finite_values_and_labels_missing_ones(monkeypatch):
+    from PIL import ImageDraw
+
+    labels = []
+    original_text = ImageDraw.ImageDraw.text
+
+    def text(draw, xy, value, *args, **kwargs):
+        labels.append(value)
+        return original_text(draw, xy, value, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", text)
+    rows = [(280, 9, 69, math.nan, math.inf, 80, 120), (290, 9, 69, 13, 8, 80, 120),
+            (300, 9, 69, math.nan, math.nan, 80, 120)]
+    png = charts.render(rows, 300, now=300)
+    assert png.startswith(b"\x89PNG")
+    assert {"R -", "W -", "20 MB/s"} <= set(labels)
+    assert all("nan" not in label.lower() and "inf" not in label.lower() for label in labels)
+    spec = next(spec for spec in charts.CHARTS if spec[2] == "MB/s")
+    assert charts.chart_width(rows, spec, charts._fonts()) <= charts.chart_width(
+        [(300, 9, 69, 1e12, 1e12, 80, 120)], spec, charts._fonts())
+
+
+def test_all_missing_image_has_the_empty_plot_background():
+    rows = [(300, *([math.nan] * 6))]
+    image = Image.open(io.BytesIO(charts.render(rows, 300, now=300)))
+    empty = Image.open(io.BytesIO(charts.render([], 300, now=300)))
+    assert image.size == empty.size
+    for y in (charts.HEAD_H, charts.HEAD_H + charts.CHART_H):
+        body = (10, y + 90, image.width - 10, y + charts.CHART_H)
+        assert image.crop(body).tobytes() == empty.crop(body).tobytes()
 
 
 def test_large_history_values_keep_units_in_scientific_notation():

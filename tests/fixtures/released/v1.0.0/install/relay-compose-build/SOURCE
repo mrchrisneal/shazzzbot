@@ -1,0 +1,208 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--role",
+    "relay",
+    "--method",
+    "compose-build",
+    "--no-helper",
+    "--unattended"
+  ],
+  "entries": [
+    {
+      "path": "/capture/install/relay-compose-build/app",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/.env",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "d537e464e93e6d348a7692a0ed1d44710a5eddecb2ecb538ad77dabce654f09c"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/.setup-identity",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "84c56b75f57f6bcdaabf19ffe5730da81bf9bdb64d2a6f7748ee26ff96f2dda3"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/.setup-state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f64fae0ff0100b6c6873f0165e34eb44618fa895cf75ebf46691d98763bc3ef7"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/compose.relay.yaml",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "08cbb78263c0751001e66669e41b23abe3bde073157a90be29aa5492e8eb006f"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/data",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/data/api.key",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/data/cert.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "2f5737af50aafcfc66e7d0ef441af69071ab8e9f994fe1c4195d5b3ef6aa5a83"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/app/data/key.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "193e1e4d8039eb40100414be3a1d79150cf05abe0469f0b8d22e16165d9649f6"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-build/backups/20261127-195852.1cf47dc0d7fc",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-build/backups/20261127-195852.1cf47dc0d7fc/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "4340f5bab57bff5f368d386db7050dba4dbf56efc1d69b16aa0c308264d31f05"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/backups/install-identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "7b9691daa194d1fd13a99650061ea326bd12e3eb11af73c5900282d20389a847"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/backups/wizard-answers.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "08c55592c33ff9fc0964b623b0f9b79980ecc38013852856fc6ffdf3f847dd9c"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/compose_relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "dca95b6b9582ab1c06d4ea5a1e3aad126d702eb83f33a2996ff04274c86e7bf1"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/ids",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-build/ids/60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f9b1ddc074fb01fbf763db6e9fafae549d51c914fc956613214f3eaffc95b58c"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/image-pin",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "878dfc2f53d03a3cf74f65b8951f8d47f16f13655f4f3fcc208509247652d1cf"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/image_60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/net",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "4017f651b3e1544ff5984a3f8c46c9623a8c0d288c6a9156780ebadb1a72bdc4"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/net-owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "aeb768400b980bc30b642de3f4319a648e81076a80e5d019168f175ecde3023e"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "aeb768400b980bc30b642de3f4319a648e81076a80e5d019168f175ecde3023e"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/run_relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/running-image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "774980e51aba865f31e2e6495cb9c0d32cfa4ca8044358f8cd7aa332badd43b7"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/runtime_60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "b490624bc9ade3696a08dd3125f72ed0de74da4e4def74a6b204afd5256eb4d5"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a4ecc5c87d811bbff7a118c17ef8cf83318cb623a103c15b8549089aa2a7f0ac"
+    },
+    {
+      "path": "/capture/install/relay-compose-build/tag_shazzzbot-4ede5cce74b889be:dev",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    }
+  ]
+}

@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import select
 import signal
+import socket
 import ssl
 import stat
+import struct
 import subprocess  # fixed isolated Python launcher, never a shell; reviewed 2026-11  # nosec B404
 import sys
 import time
@@ -20,16 +22,17 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import files, footprint, installation
+from . import files, footprint, hooktrust, installation
 from .artifact import source_version
-from .constants import ENV, MAX_ACTION_TIMEOUT, MAX_UPDATE, VERSION, version_number
+from .auth import canonical
+from .constants import ENV, MAX_ACTION_TIMEOUT, MAX_UPDATE, PROTOCOL, VERSION, version_number
 
 
 def environment(cfg: dict[str, Any]) -> dict[str, str]:
     root = footprint.ensure_workdir()
     return {**ENV, "HOME": str(root), "TMPDIR": str(root),
             "XDG_CACHE_HOME": str(root / "cache"), "XDG_CONFIG_HOME": str(root / "config"),
-            "XDG_DATA_HOME": str(root / "data")}
+            "XDG_DATA_HOME": str(root / "data"), "SHAZZZBOT_HELPER_CONFIG_SHA256": cfg["_config_sha256"]}
 
 
 @contextlib.contextmanager
@@ -48,12 +51,14 @@ def deadline(seconds: float):
 
 async def release(cfg: dict[str, Any]) -> str:
     installation.guard(cfg)
-    policy = installation.policy(cfg, footprint.home(cfg) / "helper.pyz")
+    installation.policy(cfg, footprint.home(cfg) / "helper.pyz")
     data = _loaded_bytes(cfg, footprint.home(cfg) / "helper.pyz")
-    actual = hashlib.sha256(data).hexdigest()
-    if not any(hmac.compare_digest(actual, pin)
-               for pin in (policy["sha256"], policy.get("previous_sha256", ""))):
-        raise ValueError("release worker archive does not match its pinned hash")
+    if "_generation" in cfg:
+        descriptor = cfg["_generation"]
+        hooktrust.trust_archive(data, [descriptor["archive_sha256"]], expected_format=descriptor["archive_format"])
+    else:
+        trust = hooktrust.parse_hook(installation.hook_bytes(), str(footprint.home(cfg)), str(footprint.HOOK))
+        hooktrust.trust_archive(data, trust["PINS"])
     runtime = footprint.ensure_workdir() / "runtime/helper.pyz"
     files.write_private(runtime, data, 0o700)
     with files.trusted_open(runtime) as fd:
@@ -99,196 +104,232 @@ def latest_release(url: str) -> str:
     return version.removeprefix("v")
 
 
-REEXEC = r"""
-import builtins, hashlib, hmac, json, os, signal, stat, sys, tempfile, runpy, zipimport
-path, config, digest, result = sys.argv[1:]
-parent = os.path.dirname(path)
-if (os.path.basename(path) != "helper.pyz" or config != os.path.join(parent, "config.json")
-        or os.path.basename(result) != "update.result" or os.path.basename(os.path.dirname(result)) != "socket"):
-    raise ValueError("invalid update paths")
-home = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-info = os.fstat(home)
-if info.st_uid != 0 or info.st_mode & 0o077:
-    raise ValueError("unsafe helper home")
-home_identity = (info.st_dev, info.st_ino)
-work = os.path.dirname(os.path.dirname(result))
-working = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-info = os.fstat(working)
-if info.st_uid != 0 or info.st_mode & 0o077:
-    raise ValueError("unsafe helper work directory")
-socket = os.open("socket", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=working)
-try:
-    os.mkdir("runtime", 0o700, dir_fd=working)
-except FileExistsError:
+HANDSHAKE_TIMEOUT = 30
+
+
+class ParentLost(OSError):
     pass
-runtime = os.open("runtime", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=working)
-info = os.fstat(runtime)
-if info.st_uid != 0 or info.st_mode & 0o077:
-    raise ValueError("unsafe helper runtime directory")
-os.close(working)
-os.close(home)
-info = os.fstat(socket)
-if info.st_uid != 0 or info.st_mode & 0o027:
-    raise ValueError("unsafe helper socket directory")
-clean = dict(os.environ)
-ready = False
-archives = []
 
-def read_private(name):
-    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+def _send(channel: socket.socket, value: dict, timeout: float = HANDSHAKE_TIMEOUT) -> None:
+    channel.settimeout(timeout)
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    if len(raw) > 4096:
+        raise ValueError("helper preparation message too large")
+    channel.sendall(raw)
+
+
+def _receive(channel: socket.socket, timeout: float = HANDSHAKE_TIMEOUT, *, first_only: bool = False) -> dict:
+    channel.settimeout(timeout)
+    end = time.monotonic() + timeout
+    raw = bytearray()
+    while b"\n" not in raw:
+        channel.settimeout(max(0.001, end - time.monotonic()))
+        part = channel.recv(4097 - len(raw))
+        if not part:
+            raise ParentLost("helper preparation peer disconnected")
+        raw.extend(part)
+        if len(raw) > 4096 or time.monotonic() > end:
+            raise TimeoutError("helper preparation timed out")
+    if first_only:
+        raw = raw.partition(b"\n")[0] + b"\n"
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+        raise ValueError("invalid helper preparation message")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise TypeError("invalid helper preparation message")
+    return value
+
+
+def _binding(nonce: str, digest: str, hook: str, pid: int, start: str) -> dict:
+    return {"nonce": nonce, "sha256": digest, "hook_sha256": hook, "pid": pid, "start": start}
+
+
+def prepare(cfg: dict, fd: int) -> None:
+    channel = socket.socket(fileno=fd)
+    channel.set_inheritable(False)
     try:
-        info = os.fstat(directory)
-        if (info.st_dev, info.st_ino) != home_identity:
-            raise ValueError("helper home identity changed")
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    finally:
-        os.close(directory)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if info.st_uid != 0 or info.st_mode & 0o077 or not stat.S_ISREG(info.st_mode):
-            raise ValueError("unsafe update file")
-        data = stream.read(1048577)
-        if len(data) > 1048576:
-            raise ValueError("update file too large")
-        return data
-
-def replace(directory, name, data, mode):
-    fd, tmp = tempfile.mkstemp(prefix=".helper-", dir="/proc/self/fd/" + str(directory))
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(os.path.basename(tmp), name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        try:
-            os.unlink(os.path.basename(tmp), dir_fd=directory)
-        except FileNotFoundError:
-            pass
-
-def archive(expected):
-    data = read_private("helper.pyz")
-    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected):
-        raise ValueError("update hash mismatch")
-    replace(runtime, "helper.pyz", data, 0o700)
-    fd = os.open("helper.pyz", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=runtime)
-    archives.append(fd)
-    return fd
-
-def acknowledge(actual):
-    global ready
-    if not hmac.compare_digest(actual, digest):
-        raise ValueError("running update hash mismatch")
-    replace(socket, "update.result", json.dumps({"ok": True, "sha256": digest}).encode(), 0o600)
-    ready = True
-    signal.alarm(0)
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-
-def timeout(signum, frame):
-    raise TimeoutError("helper startup timed out")
-
-try:
-    signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(30)
-    loaded = archive(digest)
-    builtins._shazzzbot_ready = acknowledge
-    execution = "/proc/self/fd/" + str(loaded)
-    sys.path_importer_cache.pop(execution, None)
-    zipimport._zip_directory_cache.pop(execution, None)
-    sys.argv = [execution, "--config", config]
-    runpy.run_path(execution, run_name="__main__")
-    if not ready:
-        raise RuntimeError("helper exited before startup")
-except BaseException:
-    if ready:
+        message = _receive(channel)
+        body = installation.hook_bytes()
+        trust = hooktrust.parse_hook(body, str(footprint.home(cfg)), str(footprint.HOOK))
+        digest = cfg["_loaded_sha256"]
+        if message.get("parent") != os.getppid():
+            raise ParentLost("helper preparation parent changed")
+        if set(message) != {"event", "nonce", "sha256", "hook_sha256", "parent", "parent_start", "old_hook_sha256",
+                            "previous_sha256"} \
+                or message["event"] != "PREPARE" \
+                or not isinstance(message["nonce"], str) or re.fullmatch(r"[0-9a-f]{64}", message["nonce"]) is None \
+                or message["parent"] != os.getppid() or files.process_start(os.getppid()) != message["parent_start"] \
+                or message["old_hook_sha256"] != hashlib.sha256(body).hexdigest() \
+                or message["sha256"] != digest or digest != cfg["update_sha256"] \
+                or trust["CONFIG_SHA256"] != cfg["_config_sha256"] \
+                or message["previous_sha256"] not in trust["PINS"]:
+            raise ValueError("helper preparation binding changed")
+        old = message["previous_sha256"]
+        replacement = hooktrust.replace_hook(body, str(footprint.home(cfg)), str(footprint.HOOK),
+                                             list(dict.fromkeys([digest, old])), cfg["_config_sha256"])
+        if hashlib.sha256(replacement).hexdigest() != message["hook_sha256"]:
+            raise ValueError("helper prepared hook digest changed")
+        with footprint.open_home(cfg) as home:
+            if not footprint.identity(home)["active"]:
+                raise ValueError("helper installation was disabled")
+        binding = _binding(message["nonce"], digest, message["hook_sha256"], os.getpid(),
+                           files.process_start(os.getpid()))
+        _send(channel, {"event": "READY", **binding})
+        commit = _receive(channel)
+        if commit != {"event": "COMMIT", **binding}:
+            raise ValueError("helper commit binding changed")
+        cfg["_hook_sha256"] = binding["hook_sha256"]
+        installation.guard(cfg)
+        cfg["_preparation"] = (channel, binding)
+    except (EOFError, TimeoutError, ConnectionError):
+        channel.close()
+        raise ParentLost("helper preparation parent unavailable") from None
+    except BaseException:
+        channel.close()
         raise
-    signal.alarm(0)
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    previous = read_private("helper.pyz.prev")
-    previous_digest = hashlib.sha256(previous).hexdigest()
-    pins = json.loads(read_private("policy.json"))
-    if not isinstance(pins, dict) or type(pins.get("format")) is not int or pins["format"] != 1:
-        raise ValueError("unsupported helper policy format; written by a newer Shazzzbot or invalid")
-    if previous_digest not in (pins.get("sha256"), pins.get("previous_sha256")):
-        raise ValueError("previous helper does not match its pinned hash")
-    home = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def serving(cfg: dict) -> None:
+    prepared = cfg.pop("_preparation", None)
+    if prepared is None:
+        return
+    channel, binding = prepared
     try:
-        info = os.fstat(home)
-        if (info.st_dev, info.st_ino) != home_identity:
-            raise ValueError("helper home identity changed")
-        replace(home, "helper.pyz", previous, 0o700)
+        installation.guard(cfg)
+        _send(channel, {"event": "SERVING", **binding})
+    except OSError:
+        raise ParentLost("helper preparation parent unavailable") from None
     finally:
-        os.close(home)
-    replace(socket, "update.result", json.dumps({"ok": False, "sha256": digest}).encode(), 0o600)
-    print("update startup failed; restored previous helper", file=sys.stderr, flush=True)
-    loaded = archive(previous_digest)
-    os.set_inheritable(loaded, True)
-    os.execve(sys.executable, [sys.executable, "-I", "-B", "/proc/self/fd/" + str(loaded), "--config", config], clean)
-finally:
-    for fd in archives + [socket, runtime]:
-        os.close(fd)
+        channel.close()
+
+
+def restart_hook(cfg: dict) -> None:
+    body = installation.hook_bytes()
+    trust = hooktrust.parse_hook(body, str(footprint.home(cfg)), str(footprint.HOOK))
+    if trust["CONFIG_SHA256"] != cfg["_config_sha256"]:
+        raise ValueError("helper recovery config digest changed")
+    # Fixed hook path, argv list, no shell interpolation; env from the root-only pinned config. reviewed 2026-11
+    # bearer:disable python_lang_code_injection
+    os.execve("/bin/bash", ["/bin/bash", str(footprint.HOOK)], environment(cfg))  # nosec B606
+
+
+def _stop(pidfd: int, timeout: float) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    if not poller.poll(int(timeout * 1000)):
+        raise ValueError("helper did not drain; manual recovery required")
+
+
+HEALTH_PROBE = r"""
+import json, socket, struct, sys
+fd, pid, digest, protocol = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(2)
+    client.connect("/proc/self/fd/" + fd + "/helper.sock")
+    actual, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if actual != int(pid) or uid != 0:
+        raise ValueError("wrong recovered helper peer")
+    request = sys.stdin.buffer.read(16385)
+    if len(request) > 16384:
+        raise ValueError("oversized health request")
+    client.sendall(request)
+    raw = bytearray()
+    while b"\n" not in raw:
+        part = client.recv(4097 - len(raw))
+        if not part:
+            raise ValueError("missing health reply")
+        raw.extend(part)
+        if len(raw) > 4096:
+            raise ValueError("oversized health reply")
+    value = json.loads(raw.partition(b"\n")[0])
+    if value.get("sha256") != digest or value.get("protocol") != int(protocol):
+        raise ValueError("recovered helper health failed")
+    print("ok")
 """
 
 
-def wait_update(cfg: dict[str, Any], path: Path, digest: str, timeout: int = 35) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        installation.guard(cfg)
+def _peer_health(cfg: dict, pid: int, digest: str, request: bytes, timeout: float) -> None:
+    permitted = [uid for uid in cfg["peer_uids"] if type(uid) is int and 0 <= uid < 2**32 - 1]
+    if not permitted:
+        raise ValueError("no allowed peer for recovered helper health")
+    with files.trusted_open(Path(cfg["socket"]).parent, directory=True) as fd:
         try:
-            result = json.loads(files.private_read(path))
-        except FileNotFoundError:
-            time.sleep(0.1)
-            continue
-        if result == {"ok": True, "sha256": digest}:
-            return
-        raise ValueError("updated helper failed startup")
-    raise ValueError("updated helper startup timed out")
+            # Constant probe source, argv list, no shell; uid, gid and env come from the root-only pinned
+            # config. reviewed 2026-11
+            # bearer:disable python_lang_os_command_injection
+            # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", HEALTH_PROBE, str(fd), str(pid),  # nosec B603
+                                     digest, str(PROTOCOL)], input=request, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=timeout, check=False, close_fds=True,
+                                    pass_fds=(fd,), user=permitted[0], group=cfg["socket_gid"], extra_groups=[],
+                                    env=environment(cfg))
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("recovered helper health timed out") from None
+    if result.returncode or result.stdout != b"ok\n":
+        raise ValueError("recovered helper health check failed")
 
 
-def restore_running(cfg: dict[str, Any], path: Path, pinned: Path, original: bytes, pidfd: int,
-                    result: Path, timeout: int) -> None:
-    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-    poller = select.poll()
-    poller.register(pidfd, select.POLLIN)
-    if not poller.poll((timeout + 30) * 1000):
-        raise ValueError("new helper did not stop; manual recovery required")
-    _write_archive(cfg, original)
-    digest = hashlib.sha256(original).hexdigest()
-    result.unlink()
-    canonical_result = Path(cfg["socket"]).parent / "update.result"
-    child = subprocess.Popen(  # fixed hash-checking isolated launcher; reviewed 2026-11  # nosec B603
-        [sys.executable, "-I", "-B", "-c", REEXEC, str(path), cfg["_config"], digest, str(canonical_result)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=environment(cfg), close_fds=True, start_new_session=True)
+def _health(cfg: dict, child: subprocess.Popen, digest: str, timeout: float = 30) -> None:
+    with footprint.open_home(cfg) as home:
+        key = footprint.read_at(home, "api.key", 4096).strip()
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if child.poll() is not None:
+            raise ValueError("recovered helper exited before readiness")
+        try:
+            identity = json.loads(files.private_read(Path(cfg["socket"]).parent / "helper.pid"))
+            if identity.get("pid") != child.pid or identity.get("start") != files.process_start(child.pid) \
+                    or identity.get("path") != str(footprint.home(cfg) / "helper.pyz"):
+                raise ValueError("recovered helper process identity changed")
+            request = {"action": "hello", "args": {}, "ts": time.time(), "nonce": secrets.token_hex(16),
+                       "protocol": PROTOCOL}
+            request["sig"] = hmac.new(key, canonical(request), hashlib.sha256).hexdigest()
+            if 0 not in cfg["peer_uids"]:
+                _peer_health(cfg, child.pid, digest, canonical(request) + b"\n", max(0.001, end - time.monotonic()))
+                return
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(min(1, max(0.001, end - time.monotonic())))
+                client.connect(cfg["socket"])
+                peer, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if peer != child.pid or uid != 0:
+                    raise ValueError("recovered helper peer identity changed")
+                client.sendall(canonical(request) + b"\n")
+                reply = _receive(client, min(1, max(0.001, end - time.monotonic())), first_only=True)
+                if reply.get("sha256") != digest or reply.get("protocol") != PROTOCOL:
+                    raise ValueError("recovered helper health check failed")
+                return
+        except (FileNotFoundError, ConnectionError, TimeoutError):
+            time.sleep(0.05)
+    raise ValueError("recovered helper readiness timed out")
+
+
+def restore_running(cfg: dict, path: Path, snapshot: dict, data: bytes, lock: int) -> None:
+    installation.restore(cfg, snapshot, data)
+    env = {**environment(cfg), "SHAZZZBOT_HELPER_UPDATE_LOCK_FD": str(lock)}
+    # Fixed hook path, argv list, no shell; env from the root-only pinned config. reviewed 2026-11
+    child = subprocess.Popen(["/bin/bash", str(footprint.HOOK)], stdin=subprocess.DEVNULL,  # nosec B603
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                             close_fds=True, pass_fds=(lock,), start_new_session=True)
+    handle = os.pidfd_open(child.pid, 0)
     try:
-        wait_update(cfg, result, digest)
+        _health(cfg, child, hashlib.sha256(snapshot["archive"]).hexdigest())
     except BaseException:
-        child.terminate()
+        _stop(handle, cfg["action_timeout"] + 30)
         raise
+    finally:
+        os.close(handle)
 
 
 def update(cfg: dict[str, Any], path: Path, digest: str) -> None:
-    installation.guard(cfg)
-    policy = installation.policy(cfg, path)
-    with files.trusted_open(Path(cfg["socket"]).parent, directory=True) as directory:
-        lock = os.open("update.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        try:
-            info = os.fstat(lock)
-            if info.st_uid != 0 or info.st_mode & 0o077 or not stat.S_ISREG(info.st_mode):
-                raise ValueError("unsafe update lock")
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _update(cfg, path, digest, path, footprint.fd_path(directory),
-                    {policy["sha256"], policy.get("previous_sha256", "")})
-        finally:
-            os.close(lock)
-
-
-def _write_archive(cfg: dict[str, Any], data: bytes, previous: bool = False) -> None:
-    with footprint.open_home(cfg) as home:
-        name = "helper.pyz.prev" if previous else "helper.pyz"
-        files.write_private(footprint.fd_path(home) / name, data, 0o700)
+    directory = footprint.ensure_socket(cfg["socket_gid"])
+    lock = hooktrust.update_lock(str(directory))
+    try:
+        _update(cfg, path, digest, lock)
+    finally:
+        os.close(lock)
 
 
 def _loaded_bytes(cfg: dict[str, Any], path: Path) -> bytes:
@@ -305,84 +346,146 @@ def _loaded_bytes(cfg: dict[str, Any], path: Path) -> bytes:
     return data
 
 
-def _update(cfg: dict[str, Any], path: Path, digest: str, canonical: Path, root: Path, expected: set[str]) -> None:
-    if re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None\
-            or urllib.parse.urlsplit(cfg["update_url"]).scheme != "https"\
-            or not hmac.compare_digest(cfg["update_sha256"], digest.lower())\
-            or not cfg["update_version"]:
+def _clear_staging() -> None:
+    with files.trusted_open(footprint.WORK, directory=True) as work:
+        try:
+            staging = os.open("update", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=work)
+        except FileNotFoundError:
+            return
+        try:
+            for name in ("hook", "policy", "identity", "config", "archive"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=staging)
+        finally:
+            os.close(staging)
+        os.rmdir("update", dir_fd=work)
+
+
+def _make_staging() -> Path:
+    _clear_staging()
+    with files.trusted_open(footprint.WORK, directory=True) as work:
+        os.mkdir("update", 0o700, dir_fd=work)
+    return footprint.WORK / "update"
+
+
+def _remove_staging(folder: Path | None) -> None:
+    if folder is not None:
+        failed = sys.exc_info()[0] is not None
+        try:
+            _clear_staging()
+        except (OSError, ValueError) as error:
+            if not failed:
+                raise
+            print(f"update staging cleanup failed ({type(error).__name__})", file=sys.stderr, flush=True)
+
+
+def _update(cfg: dict, path: Path, digest: str, lock: int) -> None:
+    installation.guard(cfg)
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None \
+            or urllib.parse.urlsplit(cfg["update_url"]).scheme != "https" \
+            or not hmac.compare_digest(cfg["update_sha256"], digest.lower()) or not cfg["update_version"]:
         raise ValueError("update requires its VERSION and SHA-256 pinned in config and an HTTPS update_url")
     digest = digest.lower()
-    pidfile = root / "helper.pid"
-    identity = json.loads(files.private_read(pidfile))
-    pid = identity["pid"]
-    action_timeout = identity.get("action_timeout", cfg["action_timeout"])
-    if type(action_timeout) is not int or not 1 <= action_timeout <= MAX_ACTION_TIMEOUT:
-        raise ValueError("invalid running helper timeout")
-    if type(pid) is not int or pid <= 1 or identity["path"] != str(canonical)\
-            or files.process_start(pid) != identity["start"]:
+    snapshot = installation.capture(cfg, path)
+    original = _loaded_bytes(cfg, path)
+    hooktrust.trust_archive(original, snapshot["trust"]["PINS"])
+    snapshot["archive"] = original
+    old = source_version(original, path)
+    identity = json.loads(files.private_read(Path(cfg["socket"]).parent / "helper.pid"))
+    pid, start = identity.get("pid"), identity.get("start")
+    timeout = identity.get("action_timeout", cfg["action_timeout"])
+    if type(timeout) is not int or not 1 <= timeout <= MAX_ACTION_TIMEOUT \
+            or type(pid) is not int or pid <= 1 or identity.get("path") != str(path) \
+            or files.process_start(pid) != start:
         raise ValueError("running helper identity does not match")
-    pidfd = os.pidfd_open(pid, 0)
+    old_handle = os.pidfd_open(pid, 0)
+    folder = None
+    channel = None
+    candidate = None
+    candidate_handle = None
+    peer = None
+    stopped = False
+    data = b""
     try:
-        if files.process_start(pid) != identity["start"]:
+        folder = _make_staging()
+        if files.process_start(pid) != start:
             raise ValueError("running helper changed before download")
-        signal.pidfd_send_signal(pidfd, 0)
-        original = _loaded_bytes(cfg, path)
-        if not any(hmac.compare_digest(hashlib.sha256(original).hexdigest(), pin) for pin in expected):
-            raise ValueError("installed helper does not match its pinned SHA-256")
-        old = source_version(original, canonical)
-        tls = urllib.request.HTTPSHandler(context=ssl.create_default_context())
-        opener = urllib.request.build_opener(tls, HTTPSRedirect())
+        for name, raw in (("hook", snapshot["hook"]), ("policy", json.dumps(snapshot["policy"]).encode()),
+                          ("identity", json.dumps(snapshot["identity"]).encode()), ("config", snapshot["config"]),
+                          ("archive", original)):
+            files.write_private(folder / name, raw)
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                                             HTTPSRedirect())
         with deadline(30), opener.open(cfg["update_url"], timeout=30) as response:
             if urllib.parse.urlsplit(response.geturl()).scheme != "https":
                 raise ValueError("update response must use https")
             data = response.read(MAX_UPDATE + 1)
-        if len(data) > MAX_UPDATE or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest.lower()):
+        if len(data) > MAX_UPDATE or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("update size or SHA-256 mismatch")
-        new = source_version(data, canonical)
-        if new != cfg["update_version"]:
-            raise ValueError("update VERSION must match update_version pinned in config")
-        if version_number(new) <= version_number(old):
-            raise ValueError("update VERSION must be newer")
-        event = pidfile.parent / "update.json"
-        message = f"manual update {old} -> {new}"
-        committed = False
-        acknowledged = False
-        try:
-            if files.process_start(pid) != identity["start"]:
-                raise ValueError("running helper changed during download")
-            installation.guard(cfg)
-            _write_archive(cfg, original, previous=True)
-            result = pidfile.parent / "update.result"
-            with contextlib.suppress(FileNotFoundError):
-                result.unlink()
-            files.write_private(event, message.encode())
-            committed = True
-            _write_archive(cfg, data)
-            signal.pidfd_send_signal(pidfd, signal.SIGUSR1)
-            wait_update(cfg, result, digest, action_timeout + 35)
-            acknowledged = True
-            installation.commit(cfg, canonical, data)
-        except BaseException:
-            available = True
-            try:
-                installation.guard(cfg)
-            except (OSError, ValueError):
-                available = False
-            if available:
-                if acknowledged:
-                    restore_running(cfg, canonical, path, original, pidfd, result, action_timeout)
-                    print("update persistence failed; previous helper restarted", file=sys.stderr, flush=True)
-                elif committed:
-                    _write_archive(cfg, original)
-                with contextlib.suppress(FileNotFoundError):
-                    event.unlink()
-            else:
-                with contextlib.suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-            raise
-        print(message, flush=True)
+        new = source_version(data, path)
+        if new != cfg["update_version"] or version_number(new) <= version_number(old):
+            raise ValueError("update VERSION must match its pin and be newer")
+        hooktrust.trust_archive(data, [digest])
+        if files.process_start(pid) != start or installation.hook_bytes() != snapshot["hook"]:
+            raise ValueError("running helper changed during download")
+        installation.guard(cfg)
+        _stop(old_handle, timeout + 30)
+        stopped = True
+        runtime = footprint.ensure_workdir() / "runtime/helper.pyz"
+        files.write_private(runtime, data, 0o700)
+        channel, peer = socket.socketpair()
+        nonce = secrets.token_hex(32)
+        body = installation.planned(cfg, snapshot, data)
+        hook_digest = hashlib.sha256(body).hexdigest()
+        with files.trusted_open(runtime) as archive:
+            env = {**environment(cfg), "SHAZZZBOT_HELPER_ARCHIVE_FD": str(archive),
+                   "SHAZZZBOT_HELPER_PREPARE_FD": str(peer.fileno())}
+            # Argv list, no shell; the archive is the verified fd and the config path is pinned. reviewed 2026-11
+            # bearer:disable python_lang_os_command_injection
+            candidate = subprocess.Popen([sys.executable, "-I", "-B", str(footprint.fd_path(archive)),  # nosec B603
+                        "--config", cfg["_config"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, env=env, close_fds=True,
+                        pass_fds=(archive, peer.fileno()), start_new_session=True)
+        peer.close()
+        peer = None
+        candidate_handle = os.pidfd_open(candidate.pid, 0)
+        candidate_start = files.process_start(candidate.pid)
+        _send(channel, {"event": "PREPARE", "nonce": nonce, "sha256": digest, "hook_sha256": hook_digest,
+                       "old_hook_sha256": hashlib.sha256(snapshot["hook"]).hexdigest(),
+                       "previous_sha256": hashlib.sha256(original).hexdigest(),
+                       "parent": os.getpid(), "parent_start": files.process_start(os.getpid())})
+        binding = _binding(nonce, digest, hook_digest, candidate.pid, candidate_start)
+        if _receive(channel) != {"event": "READY", **binding}:
+            raise ValueError("helper READY binding changed")
+        installation.commit(cfg, path, data, snapshot)
+        installation.verify_commit(cfg, snapshot, data)
+        _send(channel, {"event": "COMMIT", **binding})
+        if _receive(channel) != {"event": "SERVING", **binding}:
+            raise ValueError("helper SERVING binding changed")
+        with footprint.open_home(cfg) as home:
+            files.write_private(footprint.fd_path(home) / "config.pinned.json", snapshot["config"])
+        print(f"manual update {old} -> {new}", flush=True)
+    except BaseException:
+        if channel is not None:
+            channel.close()
+            channel = None
+        if candidate_handle is not None:
+            _stop(candidate_handle, timeout + 30)
+        elif candidate is not None:
+            candidate.wait(timeout=65)
+        if stopped:
+            restore_running(cfg, path, snapshot, data, lock)
+            print("update failed; previous helper health verified", file=sys.stderr, flush=True)
+        raise
     finally:
-        os.close(pidfd)
+        if channel is not None:
+            channel.close()
+        if peer is not None:
+            peer.close()
+        for handle in (candidate_handle, old_handle):
+            if handle is not None:
+                os.close(handle)
+        _remove_staging(folder)
 
 
 def main() -> None:

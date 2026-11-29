@@ -8,20 +8,28 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable
+import tomllib
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 sys.path.insert(0, os.environ.get("SHAZZZBOT_APP", "/app"))
 from shazzzbot.helper.constants import REPO
 
+if TYPE_CHECKING:
+    from shazzzbot.config import Config
+
 SNOWFLAKE = re.compile(r"[0-9]{17,20}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}")
 NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|[0-9a-fA-F:]+")
+API_KEY = "UNRAID_API_KEY"
 
 
 APPS = "https://discord.com/developers/applications"
-INVITE = "https://discord.com/oauth2/authorize?client_id={}&scope=bot+applications.commands&permissions=117760"
+INVITE = "https://discord.com/oauth2/authorize?client_id={}&scope=bot+applications.commands&permissions=125952"
 ICON_URL = f"https://raw.githubusercontent.com/{REPO}/main/assets/icon.png"
 COPY_ID = ("Turn on User Settings > Advanced > Developer Mode in Discord, then right-click the server or channel "
            "and click Copy ID.")
@@ -111,6 +119,12 @@ def set_line(lines: list[str], prefix: str, new: str, section: str = "") -> None
     raise SystemExit(f"example file has no line starting with {prefix!r}" + (f" in {section}" if section else ""))
 
 
+def activate_helper(lines: list[str]) -> None:
+    set_line(lines, "# [helper]", "[helper]")
+    set_line(lines, "# socket = ", 'socket = "/run/shazzzbot-helper/helper.sock"')
+    set_line(lines, "# key_env = ", 'key_env = "SHAZZZBOT_HELPER_KEY"')
+
+
 def toml_block(table: str, entry: dict[str, object]) -> str:
     return f"\n[[{table}]]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entry.items())
 
@@ -143,7 +157,13 @@ def forges(w: Wizard, secrets: dict[str, str]) -> list[dict[str, object]]:
                      "type forgejo or github")
         entry: dict[str, object] = {"type": kind}
         if kind == "forgejo":
-            entry["url"] = w.ask("", "  Server URL, without /api/v1", lambda v: None)
+            url = w.ask("", "  Server URL, without /api/v1", lambda v: None)
+            entry["url"] = url
+            if url.lstrip().lower().startswith("http:"):
+                if not w.yes("Send the forge token over unencrypted HTTP?"):
+                    say("  Forge skipped: HTTPS is required unless you allow HTTP.")
+                    continue
+                entry["allow_http"] = True
         env = f"{kind.upper()}_TOKEN" + (f"_{len(out) + 1}" if len(out) else "")
         entry["token_env"] = env
         token = w.ask("", "  Access token (input is hidden)", lambda v: None, secret=True)
@@ -160,18 +180,18 @@ def forges(w: Wizard, secrets: dict[str, str]) -> list[dict[str, object]]:
 
 def relay(w: Wizard, env: list[str]) -> None:
     from shazzzbot import config
-    url = w.ask("SHAZZZBOT_RELAY_URL", "Relay URL from the relay's first-start log (empty for none)",
-                lambda v: None, required=False)
-    if not url:
+
+    def check(value: str) -> str | None:
+        return validator(partial(config.relay_pair, value.removeprefix("RELAY="), "SHAZZZBOT_RELAY"))
+
+    value = w.ask("SHAZZZBOT_RELAY", "Relay pairing line from setup (empty for none; input is hidden)",
+                  check, required=False, secret=True).removeprefix("RELAY=")
+    if not value:
         return
-    key = w.ask("SHAZZZBOT_RELAY_KEY", "Relay key (input is hidden)", lambda v: None, secret=True)
-    fp = w.ask("SHAZZZBOT_RELAY_FINGERPRINT", "Relay fingerprint", lambda v: None)
-    os.environ.update(RELAY_URL=url, RELAY_KEY=key, RELAY_FINGERPRINT=fp)
-    if (error := validator(config._relays)) is not None:
-        raise SystemExit(error)
-    set_line(env, "# RELAY_URL=", f"RELAY_URL={url}")
-    set_line(env, "# RELAY_KEY=", f"RELAY_KEY={key}")
-    set_line(env, "# RELAY_FINGERPRINT=", f"RELAY_FINGERPRINT={fp}")
+    parsed = config.relay_pair(value, "SHAZZZBOT_RELAY")
+    value = f"{parsed.url},{parsed.key},{parsed.fingerprint}"
+    os.environ["RELAY"] = value
+    set_line(env, "# RELAY=", f"RELAY={value}")
 
 
 def lookup(token: str, argv: list[str]) -> list[dict[str, str]] | None:
@@ -267,6 +287,40 @@ def set_icon(w: Wizard, token: str, app_id: str) -> None:
                                                           if app_id else ""))
 
 
+def api_mode() -> bool:
+    from shazzzbot import schema
+
+    return "api" in schema.HOST_SOURCES
+
+
+def refuse_api() -> None:
+    if not api_mode():
+        raise SystemExit('host.source "api" is not available in this release')
+
+
+def unraid_api(w: Wizard, cfg: list[str]) -> str:
+    if not api_mode() or not w.prompt or not sys.stdin.isatty():
+        return ""
+    from shazzzbot import unraidapi
+
+    mode = w.ask("", "Unraid host source (files or api)",
+                 pattern(re.compile(r"files|api"), "choose files or api"), default="files")
+    if mode == "files":
+        return ""
+    url = w.ask("", "Unraid HTTPS origin", lambda value: validator(lambda: unraidapi.settings(value)))
+    override = w.ask("", "TLS verification (system, name, or pin)",
+                     pattern(re.compile(r"system|name|pin"), "choose system, name, or pin"), default="system")
+    fields = {"url": url}
+    if override == "name":
+        fields["tls_name"] = w.ask("", "TLS certificate name",
+                                   lambda value: validator(lambda: unraidapi.settings(url, tls_name=value)))
+    if override == "pin":
+        fields["tls_sha256"] = w.ask("", "TLS certificate SHA-256",
+                                     lambda value: validator(lambda: unraidapi.settings(url, tls_sha256=value)))
+    set_line(cfg, "source = ", 'source = "api"', "[host]")
+    return "\n[unraid_api]\n" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in fields.items())
+
+
 def bot(w: Wizard, examples: Path, create: set[str], bot_only: bool) -> dict[str, str]:
     from shazzzbot import config
     files: dict[str, str] = {}
@@ -314,10 +368,9 @@ def bot(w: Wizard, examples: Path, create: set[str], bot_only: bool) -> dict[str
         if bot_only:
             set_line(cfg, "docker_proxy = ", "# docker_proxy = \"http://docker-proxy:2375\"")
         if os.environ.get("SHAZZZBOT_HELPER_KEY"):
-            set_line(cfg, "# [helper]", "[helper]")
-            set_line(cfg, "# socket = ", 'socket = "/run/shazzzbot-helper/helper.sock"')
-            set_line(cfg, "# key_env = ", 'key_env = "SHAZZZBOT_HELPER_KEY"')
-        text = "\n".join(cfg) + "\n"
+            activate_helper(cfg)
+        host_api = unraid_api(w, cfg)
+        text = "\n".join(cfg) + "\n" + host_api
         text += "".join(toml_block("outputs", {"channel": int(c)}) for c in status[1:])
         text += "".join(toml_block("services.checks", s) for s in [*detected, *services(w)])
         if ".env" in create:
@@ -371,6 +424,15 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "--validate":
         validate_candidate(Path(argv[1]), argv[2])
         return 0
+    if argv and argv[0] in ("--prepare-api", "--probe-api"):
+        refuse_api()
+    if argv and argv[0] == "--prepare-api":
+        prepare_api_candidate(Path(argv[1]), unattended="--no-prompt" in argv[2:])
+        return 0
+    if argv and argv[0] == "--probe-api":
+        import asyncio
+
+        return asyncio.run(probe_api_candidate(Path(argv[1])))
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--examples", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -432,7 +494,19 @@ def schema_command(argv: list[str]) -> int:
         return 1
 
 
-def validate_config_bytes(data: bytes, env: bytes) -> None:
+@contextmanager
+def candidate_environment(values: dict[str, str]) -> Iterator[None]:
+    previous = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(values)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(previous)
+
+
+def validate_config_bytes(data: bytes, env: bytes) -> Config:
     from shazzzbot import config
 
     if not hasattr(os, "memfd_create"):
@@ -440,29 +514,150 @@ def validate_config_bytes(data: bytes, env: bytes) -> None:
     values = dotenv(env.decode("utf-8"))
     if values.get("SHAZZZBOT_ROLE", "bot") != "bot":
         raise ValueError("SHAZZZBOT_ROLE in .env must be bot")
-    previous = dict(os.environ)
+    with candidate_environment(values), \
+            os.fdopen(os.memfd_create("shazzzbot-config", flags=os.MFD_CLOEXEC), "w+b") as stream:
+        stream.write(data)
+        stream.flush()
+        return config.load(f"/proc/self/fd/{stream.fileno()}")
+
+
+async def probe_api_candidate(folder: Path) -> int:
+    from shazzzbot import hostsource, unraidapi
+    from shazzzbot.doctor import HOST_CHECKS, HOST_FIXES
+    from shazzzbot.unraidapi import Operation
+
     try:
-        os.environ.clear()
-        os.environ.update(values)
-        with os.fdopen(os.memfd_create("shazzzbot-config", flags=os.MFD_CLOEXEC), "w+b") as stream:
-            stream.write(data)
-            stream.flush()
-            config.load(f"/proc/self/fd/{stream.fileno()}")
-    finally:
-        os.environ.clear()
-        os.environ.update(previous)
+        env = (folder / ".env").read_bytes()
+        key = dotenv(env.decode()).get(API_KEY, "")
+        if not valid_api_key(key):
+            raise ValueError
+        cfg = validate_config_bytes((folder / "config.toml").read_bytes(), env)
+        if cfg.host_source != "api":
+            raise ValueError
+        settings = unraidapi.settings(cfg.unraid_api_url, cfg.unraid_api_tls_name, cfg.unraid_api_tls_sha256)
+    except (OSError, ValueError, SystemExit):
+        say("Invalid API candidate. Check config.toml and the Unraid API key in .env.")
+        return 1
+
+    try:
+        with candidate_environment({API_KEY: key}):
+            source = await hostsource.ApiSource.start(settings, events=cfg.events_enabled)
+        try:
+            report = source.report()
+        finally:
+            await source.close()
+    except (OSError, unraidapi.Error, TimeoutError):
+        say("Unraid API probe failed. Check the connection and the server log.")
+        return 1
+
+    print("Host source: Unraid API")
+    print(f"Unraid {report.unraid_version or '-'}, API {report.api_version or '-'}")
+    print("API mode uses no host-data binds. If enabled, the helper uses its API read profile.")
+    required = {Operation.INFO.value, Operation.METRICS.value, Operation.ARRAY.value}
+    if cfg.events_enabled:
+        required.add(Operation.ARCHIVE.value)
+    checks = dict(report.checks)
+    allowed = report.admitted and all(checks.get(operation) == "ok" for operation in required)
+    for operation, status in report.checks:
+        if operation == "Telemetry":
+            continue
+        label, _ = HOST_CHECKS[operation]
+        if status in {"ok", "disabled"}:
+            print(f"  {label}: {status}")
+            continue
+        blocked = operation in required or status in {"tls", "refused", "redirect"}
+        allowed = allowed and not blocked
+        _, fix = HOST_FIXES.get(status, HOST_FIXES["unavailable"])
+        print(f"  {label}: {'FAIL' if blocked else 'WARNING'}. {fix}")
+    print("Unraid API preflight passed." if allowed else "Unraid API preflight failed.")
+    return 0 if allowed else 1
+
+
+def bot_source(text: str) -> str:
+    host = tomllib.loads(text).get("host", {})
+    source = host.get("source", "files") if isinstance(host, dict) else None
+    from shazzzbot import schema
+
+    if source not in schema.HOST_SOURCES:
+        raise ValueError("host.source must be one of: " + ", ".join(schema.HOST_SOURCES))
+    return source
+
+
+def api_key_line(line: str) -> bool:
+    name, sep, _ = line.strip().removeprefix("export ").partition("=")
+    return bool(sep and name.strip() == API_KEY)
+
+
+def has_api_key(data: bytes) -> bool:
+    return any(api_key_line(line) for line in data.decode(errors="surrogateescape").splitlines())
+
+
+def valid_api_key(value: str) -> bool:
+    return 6 <= len(value) <= 512 and "$" not in value and all(33 <= ord(c) <= 126 for c in value)
+
+
+def prompt_api_key(unattended: bool) -> str:
+    if unattended or not sys.stdin.isatty():
+        raise SystemExit(f"{API_KEY} is required in .env (a terminal is needed for hidden input)")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            key = getpass.getpass("Unraid API key (input is hidden): ")
+    except (getpass.GetPassWarning, EOFError):
+        raise SystemExit("Cannot read the Unraid API key without echo") from None
+    if not valid_api_key(key):
+        raise SystemExit("Invalid Unraid API key")
+    return key
+
+
+def prepare_api_candidate(folder: Path, *, unattended: bool) -> None:
+    data = (folder / "config.toml").read_bytes()
+    if bot_source(data.decode()) != "api":
+        raise SystemExit("API candidate requires host.source = api")
+    env = folder / ".env"
+    original = env.read_bytes().decode()
+    values = dotenv(original)
+    if values.get(API_KEY):
+        validate_candidate(folder, "bot")
+        return
+    key = prompt_api_key(unattended)
+    content = "".join(line for line in original.splitlines(keepends=True) if not api_key_line(line))
+    if content and not content.endswith("\n"):
+        content += "\n"
+    content += f"{API_KEY}={json.dumps(key)}\n"
+    validate_config_bytes(data, content.encode())
+    with tempfile.TemporaryDirectory(dir=folder) as temporary:
+        pending = Path(temporary) / ".env"
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(content)
+        os.replace(pending, env)
 
 
 def validate_candidate(folder: Path, role: str) -> None:
-    values = dotenv((folder / ".env").read_text())
+    env = (folder / ".env").read_bytes()
+    values = dotenv(env.decode())
     if values.get("SHAZZZBOT_ROLE", role) != role:
         raise ValueError("SHAZZZBOT_ROLE in .env must match the selected role")
-    os.environ.update(values)
     if role == "bot":
         from shazzzbot import config
-        config.load(str(folder / "config.toml"))
+
+        path = folder / "config.toml"
+        data = path.read_bytes()
+        if bot_source(data.decode()) == "api":
+            if not valid_api_key(values.get(API_KEY, "")):
+                raise SystemExit(f"{API_KEY} needs a valid value in .env")
+            validate_config_bytes(data, env)
+            return
+        os.environ.pop(API_KEY, None)
+        os.environ.update(values)
+        config.load(str(path))
     else:
         from shazzzbot import relay as relay_mod
+        if API_KEY in values:
+            raise SystemExit(f"{API_KEY} is only for bot installs")
+        os.environ.pop(API_KEY, None)
+        os.environ.update(values)
         if not relay_mod.allowlist(os.environ.get("RELAY_ALLOW", "")):
             raise SystemExit("RELAY_ALLOW is required")
         relay_mod.accepted_keys("k" * 32)

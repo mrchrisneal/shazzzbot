@@ -7,10 +7,10 @@ import pytest
 from PIL import ImageDraw
 
 from shazzzbot import bot as runtime
-from shazzzbot import helperclient, panel, previewcfg, previewdata, sysimage, view
+from shazzzbot import helperclient, panel, previewcfg, previewdata, schema, sysimage, view
 from shazzzbot.helper.auth import Verifier
 from shazzzbot.helper.constants import PROTOCOL
-from tests.test_bot import make_bot
+from tests.botkit import make_bot
 
 
 def test_different_protocol_logs_once_and_keeps_tasks_visible(tmp_path, monkeypatch, caplog):
@@ -74,8 +74,10 @@ def test_helper_update_flag_uses_both_components_in_all_views(tmp_path, monkeypa
     identity = {"protocol": PROTOCOL, "version": version, "sha256": "a" * 64,
                 "bundle_version": bundle, "entry_sha256": "b" * 64}
     data = {"generated": runtime.time.time(), "jobs": [], "smart": [], "os_update": "",
-            "running": {}, "finished": {}, "durations": {}}
-    monkeypatch.setattr(helperclient, "request", AsyncMock(side_effect=[identity, data]))
+            "running": {}, "finished": {}, "durations": {},
+            "integrity": {"complete": True, "disks": []}}
+    monkeypatch.setattr(helperclient, "request", AsyncMock(
+        side_effect=[identity, data, {"running": [], "paused": [], "stopped": []}]))
     section = next(section for section in asyncio.run(bot.collect()) if section.key == "system")
     node = bot.helper_node
     assert (node.version, node.bundle_version, node.entry_sha256) == (version, bundle, "b" * 64)
@@ -100,7 +102,7 @@ def test_helper_update_flag_uses_both_components_in_all_views(tmp_path, monkeypa
     assert ("Installed bundle version:" in report) == (version != bundle)
     assert ("Update available." in report) is needed
     assert ("Full helper bundle update required." in report) == (bundle == "0.1.0")
-    assert "--upgrade --helper" in report
+    assert "upgrade --helper" in report
 
 
 def test_invalid_component_version_never_claims_current():
@@ -115,19 +117,23 @@ def test_helper_report_keeps_trusted_commands_and_fits_the_discord_limit(tmp_pat
     bot.latest_release = "v999999999.999999999.999999999"
     bot._release_checked = 1700000000.0
     host = "a" * 249 + ".com"
-    run_on = "b" * 249 + ".com"
     command = "python3 /trusted/helper --update " + "a" * 64
     command += " " + "x" * (1000 - len(command) - 1)
-    bot.cfg.node_updates = {"helper": {"hostname": host, "run_on": run_on, "command": command}}
+    bot.cfg.node_updates = {"helper": {"hostname": host, "command": command}}
     node = runtime.Node("helper", "untrusted host", "999999998.999999999.999999999",
                         bundle_version="999999997.999999999.999999999", entry_sha256="a" * 64)
     report = bot.update_report(node)
     assert len(report) <= 2000
-    assert host in report and run_on in report and command in report
-    assert "(runtime only)" in report and "--upgrade --helper" in report
+    assert f"Run on `{host}`:\n```\n{command}\n```" in report
+    assert "verified release installer with --upgrade --helper" in report
     assert "untrusted host" not in report and "a" * 64 in report
     bot.cfg.node_updates = {"helper": {"hostname": host, "command": "./setup.sh --upgrade --helper"}}
     assert "(runtime only)" not in bot.update_report(node)
+    bot.cfg.node_updates.clear()
+    report = bot.update_report(node)
+    assert len(report) <= 2000
+    assert f"```\n{schema.update_command(helper=True)}\n```" in report
+    assert schema.update_command(helper=True).endswith("bash shazzzbot.sh upgrade --helper")
 
 
 def test_helper_component_identity_survives_preview_snapshot_round_trip(tmp_path):

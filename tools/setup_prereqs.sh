@@ -40,7 +40,7 @@ probe() {
       local parent
       parent="$(existing_parent "$APP_DIR")"
       [ -w "$parent" ] && fs external-root "$parent" >/dev/null 2>&1 ;;
-    socket) [ -S "$DOCKER_SOCK" ] ;;
+    socket) docker_socket_gid "$DOCKER_SOCK" >/dev/null 2>&1 ;;
     port)
       [ -n "$ST_METHOD" ] && return 0
       command -v ss >/dev/null || return 0
@@ -83,7 +83,7 @@ probe_text() {
     ghcr) printf 'network reach to ghcr.io|Check DNS and the firewall: curl -I https://ghcr.io/v2/' ;;
     space) printf 'free space, %s MiB or more|Free space on the appdata share and in the Docker image (Settings > Docker)' "$MIN_FREE_MB" ;;
     appdata) printf 'install directory writable and trusted (%s)|Use a root-owned directory with root-owned ancestors and no group/other write access, or pass --dir' "$APP_DIR" ;;
-    socket) printf 'Docker socket (%s), for docker-proxy|Start Docker, or choose bot-only to skip the docker-proxy' "$DOCKER_SOCK" ;;
+    socket) printf 'Docker socket (%s) with group read and write permissions|Check the Docker socket permissions, or choose bot-only to skip the docker-proxy' "$DOCKER_SOCK" ;;
     port) printf 'port %s free on this machine|Stop the program on the port: ss -ltnp "sport = :%s". Then open %s in the firewall' \
       "$RELAY_PORT" "$RELAY_PORT" "$RELAY_PORT" ;;
     values)
@@ -149,92 +149,10 @@ print_table() {
   done
 }
 
-select_method() {
-  local m answer n
-  local -a avail=() names
-  read -r -a names <<< "$([ "$ROLE" = relay ] && echo "$METHODS_RELAY" || echo "$METHODS_BOT")"
-  [ -z "$METHOD" ] || [[ " ${names[*]} " == *" $METHOD "* ]] || die "method $METHOD is not offered for a $ROLE node"
-  while :; do
-    run_probes
-    print_table
-    avail=()
-    for m in "${names[@]}"; do
-      [ -z "$(missing "$m")" ] && avail+=("$m")
-    done
-    if [ -n "$METHOD" ]; then
-      [ -z "$(missing "$METHOD")" ] && return 0
-      say "method $METHOD needs: $(missing "$METHOD")"
-      [ "$UNATTENDED" = 0 ] || die "missing prerequisites for $METHOD: $(missing "$METHOD"); see the table above"
-    elif [ "$UNATTENDED" = 1 ]; then
-      die "--unattended needs --method (available now: ${avail[*]:-none})"
-    fi
-    printf '\nInstall methods:\n'
-    n=0
-    for m in "${names[@]}"; do
-      if [[ " ${avail[*]} " == *" $m "* ]]; then
-        n=$((n + 1))
-        printf '  %s) %s\n' "$n" "$m"
-      else
-        printf '  -  %s (needs: %s)\n' "$m" "$(missing "$m")"
-      fi
-    done
-    answer="$(ask_line "Choose a number, r to recheck, or c to cancel:")" || exit 1
-    case "$answer" in
-      r|R) continue ;;
-      c|C) die "setup cancelled" ;;
-      *)
-        if [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le "${#avail[@]}" ]; then
-          METHOD="${avail[$((answer - 1))]}"
-          return 0
-        fi
-        warn "not a choice: $answer" ;;
-    esac
-  done
-}
-
-select_helper() {
-  local answer installed=0
-  if [ "$ROLE" = relay ]; then
-    HELPER=no
-    return 0
-  fi
-  [ "$HELPER" = no ] && return 0
-  [ -f "$HELPER_DIR/helper.pyz" ] && installed=1
-  if [ "$HELPER" = ask ] && [ "$installed" = 0 ] && { [ "$MODE" = upgrade ] || [ "$UNATTENDED" = 1 ] || dry; }; then
-    HELPER=no
-    return 0
-  fi
-  while :; do
-    if [ -z "$(missing helper)" ]; then
-      if [ "$HELPER" = ask ] && [ "$installed" = 0 ]; then
-        if confirm "Install the optional host helper (Tasks section and UPS settings)?" n; then
-          HELPER=yes
-        else
-          HELPER=no
-        fi
-      else
-        HELPER=yes
-      fi
-      return 0
-    fi
-    say "the host helper needs: $(missing helper); see the table above"
-    if [ "$UNATTENDED" = 1 ]; then
-      [ "$HELPER" = yes ] && die "--helper given, but the helper prerequisites are missing"
-      warn "host helper update skipped"
-      HELPER=no
-      return 0
-    fi
-    answer="$(ask_line "Helper: s to skip it, r to recheck, or c to cancel:")" || exit 1
-    case "$answer" in
-      s|S) HELPER=no; return 0 ;;
-      r|R) run_probes; print_table ;;
-      c|C) die "setup cancelled" ;;
-    esac
-  done
-}
-
 fs() {
   case "$1" in
+    data-clone|data-retire)
+      HOLD_LOCK=1 COMMAND_TIMEOUT=1800 bounded nice -n 19 ionice -c3 python3 -I -B "$SETUP_HOME/tools/setup_manage.py" "$@" ;;
     layout-prepare|source-pack)
       bounded nice -n 19 ionice -c3 python3 -I -B "$SETUP_HOME/tools/setup_manage.py" "$@" ;;
     *) bounded python3 -I -B "$SETUP_HOME/tools/setup_manage.py" "$@" ;;
@@ -257,7 +175,9 @@ trust_install() {
       if [[ "$p" = .env || "$p" = config.toml ]]; then
         local owner=0; [ "$p" != config.toml ] || owner="$BOT_UID"
         [ "$REQUIRE_ROOT" = 1 ] || owner="$(id -u)"
-        fs private "$APP_DIR/$p" "$owner" || die "untrusted $p: require owner uid $owner and mode 0600 (0700 on vfat)"
+        if [ "$p" = .env ]; then fs private-env "$APP_DIR/$p" "$owner" || die "untrusted .env"
+        else fs private "$APP_DIR/$p" "$owner" || die "untrusted $p: require owner uid $owner and mode 0600 (0700 on vfat)"
+        fi
       else fs trust "$APP_DIR/$p" || die "untrusted install file: $p"; fi
     fi
   done
@@ -282,6 +202,7 @@ backup_now() {
 mark_mutation() {
   backup_now
   if [ "$HELPER_ONLY" = 1 ]; then
+    journal_save || die "cannot save the helper recovery record"
     MUTATING=1
     helper_transaction pending "$HELPER_DIR" "$BACKUP_PATH" || die "cannot save helper recovery marker"
     return 0
@@ -289,6 +210,7 @@ mark_mutation() {
   if [ "$MUTATING" = 0 ]; then
     fs remember-id "$BACKUP_ROOT" "$APP_DIR" "$INSTALL_ID" || die "cannot preserve install identity for recovery"
   fi
+  journal_save || die "cannot save the recovery journal"
   MUTATING=1
   printf '%s\n' "$BACKUP_PATH" | fs write "$BACKUP_ROOT/pending" || die "cannot save recovery marker"
 }
@@ -388,12 +310,18 @@ PYTHON
 }
 
 validate_configs() {
-  local candidate owner
+  local candidate owner host_source installed_pair
   dry && return 0
-  fs private "$APP_DIR/.env" "$(id -u)" || die "untrusted .env: require root ownership and mode 0600"
+  if [ -n "${API_PAIR:-}" ]; then
+    installed_pair="$(fs api-pair "$APP_DIR")" || die "cannot verify the installed API candidate"
+    [ "$installed_pair" = "$API_PAIR" ] || die "API candidate changed during setup; rerun"
+    validate_runtime_paths
+    return
+  fi
   temp_in -d "$WORK_ROOT/candidate.XXXXXX"
   candidate="$TMPF"
-  fs read "$APP_DIR/.env" | fs write "$candidate/.env" || die "cannot stage the environment candidate"
+  fs read-private-env "$APP_DIR/.env" "$(id -u)" | fs write "$candidate/.env" \
+    || die "untrusted .env or could not stage it"
   if [ "$ROLE" = bot ]; then
     owner="$BOT_UID"
     [ "$REQUIRE_ROOT" = 1 ] || owner="$(id -u)"
@@ -401,12 +329,18 @@ validate_configs() {
     fs read "$APP_DIR/config.toml" | fs write "$candidate/config.toml" || die "cannot stage the config candidate"
   fi
   validate_candidate "$candidate"
+  if [ "$ROLE" = bot ]; then
+    host_source="$(candidate_mode "$candidate/config.toml")" || die "cannot read the candidate host source"
+    if [ "$host_source" = api ]; then publish_configs "$candidate"; fi
+  fi
   validate_runtime_paths
 }
 
 validate_runtime_paths() {
-  local dir gid
+  local dir gid profile
   [ "$ROLE" = bot ] || return 0
+  profile="$(installed_mounts)" || die "cannot read the bot mount policy"
+  [ "$profile" != api ] || return 0
   dir="$(env_value "$APP_DIR/.env" HELPER_SOCKET_DIR)"
   dir="${dir:-$WORK_ROOT/socket}"
   gid="$(env_value "$APP_DIR/.env" HELPER_GID)"
@@ -419,34 +353,80 @@ validate_runtime_paths() {
 }
 
 validate_candidate() {
-  local candidate="$1"
+  local candidate="$1" host_source profile cli=--validate access=:ro
+  local -a options=() prompt=()
+  host_source="$(candidate_mode "$candidate/config.toml")" || die "cannot read the candidate host source"
+  if [ "$host_source" = api ] && [ "${2:-}" != final ]; then API_PREFLIGHT_ONLY=1; fi
+  if [ "$host_source" = api ] && [ "${2:-}" = prepare ]; then
+    cli=--prepare-api access=""
+    options=(--network none)
+    if [ "$UNATTENDED" = 1 ]; then prompt=(--no-prompt); fi
+    if [ -t 0 ] && [ "$UNATTENDED" = 0 ]; then options+=(-it); fi
+  fi
   if [ -n "${SHAZZZBOT_WIZARD_PYTHON:-}" ]; then
     SHAZZZBOT_APP="${SHAZZZBOT_WIZARD_APP:-$SRC}" bounded "$SHAZZZBOT_WIZARD_PYTHON" -I -B \
-      "$SRC/tools/setup_config.py" --validate "$candidate" "$ROLE" || die "config validation failed"
+      "$SRC/tools/setup_config.py" "$cli" "$candidate" "$ROLE" "${prompt[@]}" || die "config validation failed"
   else
     if ! docker image inspect "$(wizard_image)" >/dev/null 2>&1 \
         || { [ "$METHOD" = compose-build ] && [ "$CODE_CHANGED" = 1 ]; }; then
       mark_mutation
       ensure_image
     fi
-    docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop ALL \
+    docker run --rm "${options[@]}" --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop ALL \
       --security-opt no-new-privileges:true --user 0 -e TMPDIR=/tmp \
-      -v "$SRC/tools/setup_config.py:/setup/setup_config.py:ro" -v "$candidate:/candidate:ro" \
-      "$(wizard_image)" python -I -B /setup/setup_config.py --validate /candidate "$ROLE" \
+      -v "$SRC/tools/setup_config.py:/setup/setup_config.py:ro" -v "$candidate:/candidate$access" \
+      "$(wizard_image)" python -I -B /setup/setup_config.py "$cli" /candidate "$ROLE" "${prompt[@]}" \
       || die "config validation failed"
   fi
+  if [ "$host_source" = api ] && [ "${2:-}" != final ]; then
+    probe_api_candidate "$candidate" || die "Unraid API preflight refused the candidate"
+    profile="$(fs bot-mounts "$candidate/config.toml")" || die "cannot read the candidate mount policy"
+    if [ "$HELPER" = yes ]; then
+      install_helper api "$candidate/.env"
+      helper_wire_env "$candidate" attach
+      validate_candidate "$candidate" final
+    elif [ "$profile" = api-helper ]; then
+      local helper_home
+      helper_home="$(fs resolve-helper "$HELPER_DIR")" || die "cannot resolve the helper storage"
+      helper_inspect profile "$helper_home" api pinned \
+        || die "helper profile mismatch or missing pin; review config.json and re-pin interactively"
+    fi
+    API_PAIR="$(fs api-pair "$candidate")" || die "cannot record the validated API candidate"
+    API_PREFLIGHT_ONLY=0
+  fi
+}
+
+compose_id_refusal() {
+  local label="$1" kind="$2" stale file
+  [ "${compose_id_hint:-0}" = 1 ] || return 0
+  stale="$(fs compose-stale-id "$APP_DIR" "$label" "$ST_ROLE" "$ST_METHOD" "$ST_REF" 2>/dev/null)" || return 0
+  [ "$stale" = 1 ] || return 0
+  file="$(compose_file)" || return 0
+  warn "Set SHAZZZBOT_INSTALL_ID in $APP_DIR/.env to the install_id in $APP_DIR/.setup-identity. Unset any shell override."
+  warn "If the default network also has the stale label, service recreation reuses it. Verify it belongs exclusively to project $PROJECT before recreating it from $APP_DIR/$file."
+  if [ "$kind" != network ]; then
+    warn "On the same Docker engine, verify the affected services and their bind mounts belong to this install."
+    warn "Recreate only those services from $APP_DIR/$file with project $PROJECT."
+  fi
+  warn "Then rerun setup."
 }
 
 assert_container() {
   local name="$1" label
   if ! docker container inspect "$name" >/dev/null 2>&1; then return 0; fi
-  label="$(docker inspect --format '{{index .Config.Labels "org.shazzzbot.install"}}' "$name")" || return 1
-  [ "$label" = "$INSTALL_ID" ] || die "container $name is not owned by this install; left unchanged"
+  label="$(docker inspect --format '{{index .Config.Labels "org.shazzzbot.install"}}' "$name")" \
+    || die "cannot read the owner of container $name"
+  if [ "$label" != "$INSTALL_ID" ]; then
+    compose_id_refusal "$label" container
+    die "container $name is not owned by this install; left unchanged"
+  fi
 }
 
 assert_resources() {
-  local name ids
+  local name ids compose_id_hint=0
   if [[ "$METHOD" = compose-* ]]; then
+    if [ "$METHOD" = "${ST_METHOD:-}" ] && [ "${ROLE:-}" = "${ST_ROLE:-}" ] && [ -n "${ST_REF:-}" ] \
+        && [ "${REPLAYING:-0}${ROLLING_BACK:-0}" = 00 ]; then compose_id_hint=1; fi
     ids="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" || die "cannot list project containers"
     while IFS= read -r name; do [ -z "$name" ] || assert_container "$name"; done <<< "$ids"
     assert_named_resource network "${PROJECT}_default"
@@ -458,18 +438,19 @@ assert_resources() {
 }
 
 helper_identity() {
-  [ -n "${HELPER_DIR:-}" ] && [ -f "$HELPER_DIR/config.json" ] || return 0
+  [ -n "${HELPER_DIR:-}" ] || return 0
+  [ -f "$HELPER_DIR/config.json" ] || { [ -d "$HELPER_DIR/generations" ] && [ -f "$HOOK_DIR/script" ]; } || return 0
   fs "$1" "$HELPER_DIR/config.json" "$HELPER_RUNTIME"
 }
 
 stop_helper() {
-  local timeout deadline identity
-  timeout="$(helper_identity signal)" || return 1
+  local timeout deadline identity inspect="${1:-helper_identity}"
+  timeout="$("$inspect" signal)" || return 1
   [ -n "$timeout" ] || return 0
   deadline=$((SECONDS + timeout))
   local -x REQUEST_END="$deadline"
   while :; do
-    identity="$(helper_identity helper)" || return 1
+    identity="$("$inspect" helper)" || return 1
     [ -n "$identity" ] || return 0
     [ "$SECONDS" -lt "$deadline" ] || { warn "helper did not stop before its active drain deadline"; return 1; }
     sleep 1
@@ -482,93 +463,182 @@ start_helper() {
 }
 
 rollback() {
-  local since failed=0 restore_helper="$HELPER_CHANGED"
+  rollback_app
+}
+
+check_compose_recovery() (
+  local file profile found image
+  [ -n "$OLD_BOT_IMAGE" ] || return 1
+  [ "$ROLE" != bot ] || [ -n "$OLD_PROXY_IMAGE" ] || return 1
+  for image in "$OLD_BOT_IMAGE" "$OLD_PROXY_IMAGE"; do
+    [ -n "$image" ] || continue
+    [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    found="$(docker image inspect --format '{{.Id}}' "$image")" && [ "$found" = "$image" ] || return 1
+  done
+  file="$(compose_file)" || return 1
+  temp_in -d "$WORK_ROOT/rollback-compose.XXXXXX"
+  trap 'rm -rf -- "$TMPF"' EXIT
+  fs restore-launch "$BACKUP_PATH" "$APP_DIR" "$HELPER_DIR" "$APP_RESTORE" "$TMPF" "$file" "$ROLE" || return 1
+  fs layout-rollback-compose "$TMPF" "$TMPF/$file" "$OLD_BOT_IMAGE" "$OLD_PROXY_IMAGE" || return 1
+  if [ "$ROLE" = bot ]; then
+    profile="$(fs bot-mounts "$TMPF/config.toml")" || return 1
+    if [ "$profile" != files ]; then
+      compose_from "$TMPF/$file" "$TMPF/.env" config --no-env-resolution --format json shazzzbot 2>/dev/null \
+        | fs layout-check-api-mounts "$APP_DIR" "$profile"
+      return
+    fi
+  fi
+  compose_from "$TMPF/$file" "$TMPF/.env" config --no-env-resolution --format json "$(service)" >/dev/null 2>&1
+)
+
+rollback_app() {
+  local since row failed=0
   local -a targets=("$(service)")
   [ "$ROLE" != bot ] || targets+=(docker-proxy)
   export ROLLING_BACK=1
+  if [ -n "${LAUNCH_SHA:-}" ] && { [[ "$METHOD" = compose-* ]] || [ -z "$ST_REF" ]; }; then
+    rollback_recorded_launch
+    return
+  fi
   [ -n "$BACKUP_PATH" ] && [ "$BACKUP_PATH" != dry ] || return 1
-  if [ "$HELPER_CHANGED" = 1 ] && ! (stop_helper); then
-    warn "helper is still active; helper files will not be restored"
-    restore_helper=0
-    failed=1
+  if [ -n "${APP_RESTORE:-}" ] && [ "$SERVICE_CHANGED" = 0 ] && [[ "$METHOD" = compose-* ]]; then
+    app_restore_files restore-apply
+    return
+  fi
+  if [ -n "${APP_RESTORE:-}" ] && [ "$SERVICE_CHANGED" = 1 ] && [ -n "$ST_REF" ] && [[ "$METHOD" = compose-* ]]; then
+    if ! ( assert_resources ) || ! check_compose_recovery; then
+      warn "recovery refused the saved Compose launch"
+      return 1
+    fi
   fi
   if [ -z "$ST_REF" ] && [ "$SERVICE_CHANGED" = 1 ]; then
-    if (assert_resources); then
+    if [[ "$METHOD" != compose-* ]] && [ -n "${APP_RESTORE:-}" ]; then
+      (drop_candidates && stateless_names_absent) || failed=1
+    elif (assert_resources); then
       if [[ "$METHOD" = compose-* ]] && [ -f "$APP_DIR/$(compose_file)" ]; then
         (compose rm -s -f "${targets[@]}") || failed=1
-      elif [[ "$METHOD" != compose-* ]]; then
-        (replace_container "$(container)") || failed=1
-        if [ "$ROLE" = bot ] && [ "$METHOD" != bot-only ]; then
-          (replace_container shazzzbot-proxy) || failed=1
-        fi
       fi
     else
       failed=1
     fi
+  elif [ "$SERVICE_CHANGED" = 1 ] && parking_mode; then
+    PARKED_STATE=0; parked_record || PARKED_STATE=$?
+    if [ "$PARKED_STATE" = 2 ] || { [ "$PARKED_STATE" = 1 ] && [ "$PARKING_STARTED" = 1 ]; }; then failed=1
+    elif [ "$PARKED_STATE" = 0 ] && ! check_parked_owners; then failed=1
+    else (drop_candidates) || failed=1; fi
   fi
   if [ "$failed" != 0 ]; then warn "recovery stopped before file restoration; active resources remain"; return 1; fi
-  fs restore "$BACKUP_PATH" "$APP_DIR" "$HELPER_DIR" "$restore_helper" || return 1
-  if [[ "$METHOD" = compose-* ]] && [ -n "$OLD_BOT_IMAGE" ]; then
-    fs layout-rollback-compose "$APP_DIR" "$APP_DIR/$(compose_file)" "$OLD_BOT_IMAGE" || return 1
+  if [ -n "${APP_RESTORE:-}" ]; then
+    app_restore_files restore-apply || return 1
+  else
+    fs restore "$BACKUP_PATH" "$APP_DIR" "$HELPER_DIR" 0 || return 1
   fi
-  if [ "$METHOD" = compose-build ] && [ "$PREV_READY" = 1 ]; then docker tag "$PREV_IMAGE" "$DEV_IMAGE" || return 1; fi
-  [ "$failed" = 0 ] || return 1
-  if [ "$HELPER_CHANGED" = 1 ] && [ "$HELPER_WAS_RUNNING" = 1 ]; then start_helper || return 1; fi
+  if [[ "$METHOD" = compose-* ]] && [ -n "$OLD_BOT_IMAGE$OLD_PROXY_IMAGE" ] && [ "${API_PREFLIGHT_ONLY:-0}" = 0 ]; then
+    fs layout-rollback-compose "$APP_DIR" "$APP_DIR/$(compose_file)" "$OLD_BOT_IMAGE" "$OLD_PROXY_IMAGE" || return 1
+  fi
   if [ -z "$ST_REF" ]; then
     say "no previous deployment; fresh install files rolled back; Docker networks, volumes, and images were retained"
     return 0
   fi
-  if [ "$SERVICE_CHANGED" = 0 ]; then healthy now; return; fi
+  if [ "${DATA_REPLACEMENT:-0}" = 1 ] && [ "${DATA_ORIGINAL:-}" = absent ]; then
+    settle_parked check
+    return
+  fi
+  if [ "$SERVICE_CHANGED" = 0 ]; then
+    if parking_mode; then
+      row="$(container_row "$(container)")" || return 1
+      [[ "$row" != *" running" ]] || { healthy now; return; }
+      say "the previous $ROLE was not running; it is left stopped"
+      return 0
+    fi
+    healthy now
+    return
+  fi
+  if parking_mode; then rollback_parked; return; fi
+  check_launch_env || { warn "relay environment refused before recovery launch"; return 1; }
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ "$METHOD" = compose-build ] || [ "$METHOD" = compose-image ]; then
+    restored_api_mounts_match || { warn "recovery refused the restored Compose mount policy"; return 1; }
+    say "Starting the previous $ROLE deployment from the saved Compose configuration."
+    if [ "${SHAZZZBOT_SETUP_DEBUG:-0}" = 1 ]; then say "DEBUG: rollback launch method $METHOD"; fi
     compose up -d --no-build --force-recreate || return 1
   else
     run_containers "$ST_REF" || return 1
   fi
-  healthy "$since"
+  healthy "$since" previous
+}
+
+restore_previous() {
+  recover_sets && finish_rollback
 }
 
 recover() {
   if [ "$HELPER_ONLY" = 1 ]; then helper_only_recover; return; fi
-  local recovery_seconds=300
   [ "$MUTATING" = 1 ] && [ "$COMMITTED" = 0 ] || return 0
   MUTATING=0
   warn "installation failed; restoring the verified backup"
-  [ "$HELPER_CHANGED" != 1 ] || recovery_seconds=86730
-  if ( export RECOVERY_END=$((SECONDS + recovery_seconds)); rollback ); then
-    if [ -n "$ST_REF" ]; then
-      fs identity "$APP_DIR" "$ROLE" "$METHOD" "$ST_REF" || { warn "cannot record recovered identity"; return 1; }
-    fi
-    rm -f -- "$BACKUP_ROOT/pending"
+  if restore_previous; then
+    [ "${DATA_ORIGINAL:-}" != absent ] || return 0
     if [ -n "$ST_REF" ]; then warn "previous version runs again; recovery health verified"
     else warn "no previous deployment; fresh install files rolled back; Docker networks, volumes, and images were retained"; fi
   else warn "recovery could not be verified; inspect the install and backup $BACKUP_PATH before retrying"; fi
 }
 
+DISCOVER_PY='import runpy, sys; sys.path.insert(0, "/app"); runpy.run_module("shazzzbot.discover", run_name="__main__")'
 
 readiness() {
-  local proxy daemon bot
-  if [ "$ROLE" = bot ] && [ "$METHOD" != bot-only ]; then
-    if [[ "$METHOD" = compose-* ]]; then proxy="$(compose ps -q docker-proxy)" || return 1
-    else proxy=shazzzbot-proxy; fi
+  local phase="${1:-normal}" bot="${2:-}" proxy="${3:-}" component="${4:-all}" daemon result profile=files
+  if [ "$ROLE" = bot ] && [ "$component" != proxy ]; then
+    profile="$(installed_mounts)" || return 1
+    if [ "$profile" != files ]; then
+      if [ -z "$bot" ]; then
+        if [[ "$METHOD" = compose-* ]]; then bot="$(compose ps -q shazzzbot)" || return 1
+        else bot=shazzzbot; fi
+      fi
+      [ -n "$bot" ] && runtime_mounts_match "$bot" "$profile" "$phase" || return 1
+    fi
+  fi
+  if [ "$ROLE" = bot ] && [ "$METHOD" != bot-only ] && [ "$component" != primary ]; then
+    if [ -z "$proxy" ]; then
+      if [[ "$METHOD" = compose-* ]]; then proxy="$(compose ps -q docker-proxy)" || return 1
+      else proxy=shazzzbot-proxy; fi
+    fi
     [ -n "$proxy" ] || return 1
     docker exec "$proxy" haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg >/dev/null 2>&1 || return 1
+    [ "$component" != proxy ] || return 0
     daemon="$(docker info --format '{{.ID}}')" || return 1
     [ -n "$daemon" ] || return 1
-    if [[ "$METHOD" = compose-* ]]; then bot="$(compose ps -q shazzzbot)" || return 1
-    else bot=shazzzbot; fi
+    if [ -z "$bot" ]; then
+      if [[ "$METHOD" = compose-* ]]; then bot="$(compose ps -q shazzzbot)" || return 1
+      else bot=shazzzbot; fi
+    fi
     [ -n "$bot" ] || return 1
     docker exec "$bot" python -I -B -c \
       'import json,sys,urllib.request; o=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=o.open("http://docker-proxy:2375/info",timeout=5); d=r.read(1048577); sys.exit(len(d)>1048576 or json.loads(d).get("ID")!=sys.argv[1])' \
       "$daemon" >/dev/null 2>&1 || return 1
   fi
-  local -a command=(python -I -B -m shazzzbot.discover)
+  local -a discover=(python -I -B -c "$DISCOVER_PY")
+  local -a command=("${discover[@]}")
+  if [ "$phase" = trial ]; then
+    [[ "$bot" =~ ^[0-9a-f]{64}$ ]] || return 1
+    if [ "$ROLE" = bot ]; then command+=(ready-trial /config/config.toml)
+    else command+=(ready-relay-trial); fi
+    result="$(docker exec "$bot" "${command[@]}" 2>/dev/null)" || return 1
+    [ "$result" = '{"result": "trial-ready"}' ]
+    return
+  fi
   if [ "$ROLE" = bot ]; then
     command+=(ready /config/config.toml)
   else
     command+=(ready-relay)
   fi
-  if [[ "$METHOD" = compose-* ]]; then
+  if [ "$profile" != files ]; then
+    docker exec "$bot" "${command[@]}" >/dev/null 2>&1 || return 1
+    result="$(docker exec "$bot" "${discover[@]}" ready-api 2>/dev/null && printf '.')" || return 1
+    [ "$result" = $'{"result": "api-ready"}\n.' ]
+  elif [ -n "${2:-}" ]; then
+    docker exec "$2" "${command[@]}" >/dev/null 2>&1
+  elif [[ "$METHOD" = compose-* ]]; then
     compose exec -T "$(service)" "${command[@]}" >/dev/null 2>&1
   else
     docker exec "$(container)" "${command[@]}" >/dev/null 2>&1
@@ -591,22 +661,19 @@ assert_image() {
 capture_images() {
   local name found_image
   [ -n "$ST_METHOD" ] || return 0
-  local app_container proxy_container=shazzzbot-proxy
+  local app_container proxy_container=""
+  [ "$ROLE" != bot ] || [ "$METHOD" = bot-only ] || proxy_container=shazzzbot-proxy
   app_container="$(container)" || die "cannot identify application container"
   if [[ "$METHOD" = compose-* ]]; then
-    if [ "${ACTION:-}" = repair ] && [ ! -f "$APP_DIR/$(compose_file)" ]; then
-      app_container="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
-        --filter "label=com.docker.compose.service=$(service)")" || die "cannot identify current service"
+    if [ ! -f "$APP_DIR/$(compose_file)" ]; then
+      app_container="$(launch_slot_ids "$(service)")" || die "cannot identify current service"
       if [ "$ROLE" = bot ]; then
-        proxy_container="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
-          --filter "label=com.docker.compose.service=docker-proxy")" || die "cannot identify current proxy"
+        proxy_container="$(launch_slot_ids docker-proxy)" || die "cannot identify current proxy"
       fi
-      if [[ "$app_container" = *$'\n'* || "$proxy_container" = *$'\n'* ]]; then
-        die "multiple containers match the installed service; left unchanged"
-      fi
+      refuse_occupied_without_compose "$app_container" "$proxy_container"
     else
-      app_container="$(compose ps -q "$(service)")" || die "cannot identify current service"
-      if [ "$ROLE" = bot ]; then proxy_container="$(compose ps -q docker-proxy)" || die "cannot identify current proxy"; fi
+      app_container="$(compose ps -a -q "$(service)")" || die "cannot identify current service"
+      if [ "$ROLE" = bot ]; then proxy_container="$(compose ps -a -q docker-proxy)" || die "cannot identify current proxy"; fi
     fi
   fi
   for name in "$app_container" "$proxy_container"; do
@@ -616,26 +683,17 @@ capture_images() {
       found_image="$(docker inspect --format '{{.Image}}' "$name")" || die "cannot capture the previous image"
       [[ "$found_image" =~ ^sha256:[0-9a-f]{64}$ ]] || die "invalid previous image identity"
       if [ "$name" = "$proxy_container" ]; then OLD_PROXY_IMAGE="$found_image"; else OLD_BOT_IMAGE="$found_image"; fi
-    fi
+    elif [[ "$METHOD" = compose-* ]]; then die "cannot inspect container $name"; fi
     if [ "$ROLE" != bot ] || [ "$METHOD" = bot-only ]; then break; fi
   done
-
-}
-
-runtime_matches() {
-  local name expected="${PINNED_IMAGE:-$IMAGE:$REF}" expected_id actual_id
-  [ "$METHOD" != compose-build ] || expected="$DEV_IMAGE"
-  if [[ "$METHOD" = compose-* ]]; then name="$(compose ps -q "$(service)")" || return 1
-  else name="$(container)"; fi
-  [ -n "$name" ] && [ "$(docker inspect --format '{{.Config.Image}}' "$name")" = "$expected" ] || return 1
-  expected_id="$(docker image inspect --format '{{.Id}}' "$expected")" || return 1
-  actual_id="$(docker inspect --format '{{.Image}}' "$name")" || return 1
-  [[ "$expected_id" =~ ^sha256:[0-9a-f]{64}$ ]] && [ "$expected_id" = "$actual_id" ]
 }
 
 assert_named_resource() {
   local kind="$1" name="$2" label
   if ! docker "$kind" inspect "$name" >/dev/null 2>&1; then return 0; fi
   label="$(docker "$kind" inspect --format '{{index .Labels "org.shazzzbot.install"}}' "$name")" || return 1
-  [ "$label" = "$INSTALL_ID" ] || die "$kind $name is not owned by this install"
+  if [ "$label" != "$INSTALL_ID" ]; then
+    compose_id_refusal "$label" "$kind"
+    die "$kind $name is not owned by this install"
+  fi
 }

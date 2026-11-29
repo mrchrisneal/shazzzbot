@@ -2,6 +2,7 @@
 command permissions, and service checks."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -54,6 +55,36 @@ def choose(w: Any, env: str, detected: str, offer: str, question: str, check: An
     return w.ask(env, question, check, required=False)
 
 
+def netdata_help(sc: ModuleType, found: dict[str, Any]) -> None:
+    webgui = clean(found.get("webgui"))
+    try:
+        parts = urlsplit(webgui)
+        ipaddress.ip_address(parts.hostname or "")
+        valid = re.fullmatch(r"https?://[0-9a-f.:\[\]]+(:[0-9]+)?", webgui) and http(webgui) is None
+    except ValueError:
+        valid = False
+    if found.get("ca") is True and valid:
+        sc.say("Netdata adds the detailed alerts. The easiest install is Community Applications:")
+        sc.say(f"{webgui}/Apps?search=netdata (log in to Unraid first if it asks)")
+    else:
+        sc.say(f"Netdata adds the detailed alerts. To install it: {NETDATA_HELP}")
+    gid = clean(found.get("docker_gid"))
+    if not re.fullmatch(r"[0-9]+", gid):
+        return
+    sc.say("Or paste this on the server, then run setup again:")
+    sc.say("docker run -d --name netdata --network host --restart unless-stopped "
+           "--cap-add SYS_PTRACE --cap-add SYS_ADMIN --security-opt apparmor=unconfined "
+           "--log-opt max-size=200m --log-opt max-file=1 "
+           f"-e PGID={gid} -e DO_NOT_TRACK=1 "
+           "-v /proc:/host/proc:ro -v /sys:/host/sys:ro -v /etc/os-release:/host/etc/os-release:ro "
+           "-v /etc/passwd:/host/etc/passwd:ro -v /etc/group:/host/etc/group:ro "
+           "-v /var/run/docker.sock:/var/run/docker.sock:ro "
+           "-v /mnt/user/appdata/netdata/config:/etc/netdata "
+           "-v /mnt/user/appdata/netdata/lib:/var/lib/netdata "
+           "-v /mnt/user/appdata/netdata/cache:/var/cache/netdata netdata/netdata:stable")
+    sc.say("Community Applications installs are the ones Unraid can edit and update.")
+
+
 def snowflakes(sc: ModuleType, env: str) -> list[int]:
     parts = [p for p in re.split(r"[\s,]+", os.environ.get(env, "")) if p]
     if not all(sc.SNOWFLAKE.fullmatch(p) for p in parts):
@@ -69,6 +100,9 @@ def jellyfin(sc: ModuleType, w: Any, found: dict[str, Any], env: list[str], crea
     url = choose(w, "SHAZZZBOT_JELLYFIN_URL", clean(found.get("jellyfin")), "Show Jellyfin now-playing from {}?",
                  "Jellyfin URL (empty for none)", http)
     if not url:
+        return ""
+    if url.startswith("http://") and not w.yes("Send the Jellyfin API key over unencrypted HTTP?"):
+        sc.say("  Jellyfin skipped: HTTPS is required unless you allow HTTP.")
         return ""
     key = w.ask("SHAZZZBOT_JELLYFIN_KEY", "Jellyfin API key, from Dashboard > API Keys (input is hidden)",
                 lambda v: None, required=False, secret=True)
@@ -151,12 +185,14 @@ def run(sc: ModuleType, w: Any, cfg: list[str], env: list[str], create: set[str]
         sc.set_line(cfg, "# target = ", f"target = {json.dumps(nut)}")
     netdata = clean(found.get("netdata"))
     if w.prompt and not netdata and not os.environ.get("SHAZZZBOT_NETDATA_URL"):
-        sc.say(f"Netdata adds the detailed alerts. To install it: {NETDATA_HELP}")
+        netdata_help(sc, found)
     if url := choose(w, "SHAZZZBOT_NETDATA_URL", netdata, "Use Netdata at {} for alerts?",
                      "Netdata URL (empty for none)", http):
         sc.set_line(cfg, "url = ", f"url = {json.dumps(url)}", section="[netdata]")
     if url := jellyfin(sc, w, found, env, create):
         sc.set_line(cfg, "url = ", f"url = {json.dumps(url)}", section="[jellyfin]")
+        if url.startswith("http://"):
+            sc.set_line(cfg, "allow_http = ", "allow_http = true", section="[jellyfin]")
     rows = containers(found)
     if allow := restarts(sc, w, [c["name"] for c in rows]):
         sc.set_line(cfg, "allow = ", f"allow = {json.dumps(allow)}", section="[restarts]")

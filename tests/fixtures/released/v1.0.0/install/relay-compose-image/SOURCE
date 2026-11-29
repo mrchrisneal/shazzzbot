@@ -1,0 +1,203 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--role",
+    "relay",
+    "--method",
+    "compose-image",
+    "--no-helper",
+    "--unattended",
+    "--version",
+    "v1.0.0"
+  ],
+  "entries": [
+    {
+      "path": "/capture/install/relay-compose-image/app",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/.env",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "d537e464e93e6d348a7692a0ed1d44710a5eddecb2ecb538ad77dabce654f09c"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/.setup-identity",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5182df8882aba9971acdfb3798a4474a388801acaa7c845bf772b4fbee4b561f"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/.setup-state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5659e245db3d09d101508defe714eb5534676b3b00f1762864607417deb6a7b3"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/compose.yaml",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "dd9514d4ff34a785bb8bbb554189ff481b00db9a9d96420d9564a39c1d28534b"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/data",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/data/api.key",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/data/cert.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "2f5737af50aafcfc66e7d0ef441af69071ab8e9f994fe1c4195d5b3ef6aa5a83"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/app/data/key.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "193e1e4d8039eb40100414be3a1d79150cf05abe0469f0b8d22e16165d9649f6"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-image/backups/20261127-195807.3ea396728d6e",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-image/backups/20261127-195807.3ea396728d6e/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5cc53c2ed181543fba2b30b6054d37d70eee686593a96dce7c54ccc134238c5d"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/backups/install-identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "1cdfad05fb4da5c0d8e115d785c019b13b42c92454c8c8cb2ca21240f95fac65"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/backups/wizard-answers.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "75ada403712bd24cb985495c9cd2b20421d17fba5a7cf94c685d08baf3a7e239"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/compose_relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "39c7301233ccdcc9bbf2731be23f6dc3a784c3fa1e5c78f6287d57a87f599f02"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/ids",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-compose-image/ids/60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f9b1ddc074fb01fbf763db6e9fafae549d51c914fc956613214f3eaffc95b58c"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/image-pin",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "878dfc2f53d03a3cf74f65b8951f8d47f16f13655f4f3fcc208509247652d1cf"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/image_60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/net",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "4017f651b3e1544ff5984a3f8c46c9623a8c0d288c6a9156780ebadb1a72bdc4"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/net-owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "5ccecfaf6cce02cfc16b03c889763e8bff2de8c4bd0b78af401437d84f17c4e6"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5ccecfaf6cce02cfc16b03c889763e8bff2de8c4bd0b78af401437d84f17c4e6"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/run_relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/running-image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "839d5710e759055555f4cddc6f932137c2ec31dc6ebbcc285acc87a96ecbafc4"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/runtime_60bcb0f0197c0a5da17bff499163da70f8cd893f27597c13a1e592c93851e261",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6781dd7e01a42ed8a512ab4ffd4eebd59cf8c6504c0afe2190d61461af2247e8"
+    },
+    {
+      "path": "/capture/install/relay-compose-image/state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "a4ecc5c87d811bbff7a118c17ef8cf83318cb623a103c15b8549089aa2a7f0ac"
+    }
+  ]
+}

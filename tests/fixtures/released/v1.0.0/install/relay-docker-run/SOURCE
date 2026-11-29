@@ -1,0 +1,175 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--role",
+    "relay",
+    "--method",
+    "docker-run",
+    "--no-helper",
+    "--unattended",
+    "--version",
+    "v1.0.0"
+  ],
+  "entries": [
+    {
+      "path": "/capture/install/relay-docker-run/access_shazzzbot-relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "deacaa5b9b9c56aa7946f18b273228ef76c9aeab2058011fc8a9e8efb9e6ad54"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/.env",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "d537e464e93e6d348a7692a0ed1d44710a5eddecb2ecb538ad77dabce654f09c"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/.setup-identity",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "7477b62a41e3735c40b05c3a71752a35dc8a354f30254ebb831b2d56939ae3aa"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/.setup-state",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "9c263759604077e615dee8552464335875691817bcfdde68788a7f019a6cde20"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/data",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/data/api.key",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/data/cert.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "2f5737af50aafcfc66e7d0ef441af69071ab8e9f994fe1c4195d5b3ef6aa5a83"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/app/data/key.pem",
+      "uid": 10001,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "193e1e4d8039eb40100414be3a1d79150cf05abe0469f0b8d22e16165d9649f6"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-docker-run/backups/20261127-195720.4f342f285de3",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-docker-run/backups/20261127-195720.4f342f285de3/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "83e08efd433d3b23a89adac4cd3bfbd25fb6f9d242876e529e6b9cfa4dda217d"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/backups/install-identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "fc346cd8de4656caf5ceb6c500cad77e80dd78f8947dd41bc3718c2e31631564"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/backups/wizard-answers.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "751769710e90d33d6cc54a3d13fa689053660573f6e30c91fceed12ef07440ce"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/ids",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/capture/install/relay-docker-run/ids/3761c6aa2b6d1ab46e82a2467f78d0a1c42fa07c53b02ab11f008db3a00c137c",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "7e2ede38ff039a681da47d99ae0f2b522f0d57540cd9d7814a9a9e780f8303d4"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/image-pin",
+      "uid": 0,
+      "gid": 0,
+      "mode": 420,
+      "sha256": "878dfc2f53d03a3cf74f65b8951f8d47f16f13655f4f3fcc208509247652d1cf"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/image_3761c6aa2b6d1ab46e82a2467f78d0a1c42fa07c53b02ab11f008db3a00c137c",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "6c72a5fcba33ca22516525a84d25acf4cbe54cbf1e491a2b07519ea7c2f6a281"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/owner",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "8d59a3d55a157fbc61b20b971dfaffea0449a8ba93ec349930be7447c54c061f"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/run_shazzzbot-relay",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/running-image",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "839d5710e759055555f4cddc6f932137c2ec31dc6ebbcc285acc87a96ecbafc4"
+    },
+    {
+      "path": "/capture/install/relay-docker-run/runtime_3761c6aa2b6d1ab46e82a2467f78d0a1c42fa07c53b02ab11f008db3a00c137c",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "31187e8dafee482423baf6fb45c390af5e5d507d4637bcaf53753a08c34495dd"
+    }
+  ]
+}

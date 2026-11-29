@@ -1,5 +1,9 @@
 """Validated recent workflow runs shared by read-only forge clients."""
+import logging
+
 from .forge import API, Entry, Problem, ci, count, items, obj, stamp
+
+log = logging.getLogger(__name__)
 
 LIMIT = 5
 
@@ -20,15 +24,16 @@ async def _recent(api: API, repo: str, github: bool) -> list[dict]:
         return first
     page = (total + LIMIT - 1) // LIMIT
     last, _ = await _page(api, repo, size, page)
-    if len(last) < LIMIT:
-        previous = first if page == 2 else (await _page(api, repo, size, page - 1))[0]
-        last = [*previous, *last]
-    return last
+    if len(last) < LIMIT and page > 2:
+        last = [*(await _page(api, repo, size, page - 1))[0], *last]
+    # Forgejo 13 lists oldest first and 15 newest first; read() sorts, so keep both ends.
+    return [*first, *last]
 
 
 async def read(api: API, repo: str, *, github: bool = False) -> list[Entry]:
     rows = await _recent(api, repo, github)
     out = []
+    seen: set[int] = set()
     for row in rows:
         state, level = ci(row.get("conclusion") if github and row.get("status") == "completed" else row.get("status"))
         start = stamp(row.get("run_started_at" if github else "started"))
@@ -46,10 +51,17 @@ async def read(api: API, repo: str, *, github: bool = False) -> list[Entry]:
             raise Problem("invalid data")
         name = api.text(row.get("name" if github else "workflow_id"), 64)
         number = count(row.get("run_number" if github else "index_in_repo"))
-        if not name or not number:
+        workflow = row.get("workflow_id")
+        if not name or not number or not (type(workflow) is int and workflow > 0 if github
+                                          else isinstance(workflow, str) and 0 < len(workflow) <= 255):
             raise Problem("invalid data")
+        if not github:
+            if number in seen:
+                log.debug("forge runs %s: run #%d on two pages, kept once", repo, number)
+                continue
+            seen.add(number)
         out.append((start, 0 if github else number,
-                    Entry(api.text(repo, 210), (f"{name} #{number}", state), start, level, end)))
+                    Entry(api.text(repo, 210), (f"{name} #{number}", state), start, level, end, str(workflow))))
     return [entry for _, _, entry in sorted(out, key=lambda item: item[:2], reverse=True)[:LIMIT]] \
         or [Entry(api.text(repo, 210), ("no runs",))]
 

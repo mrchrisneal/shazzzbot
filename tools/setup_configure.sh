@@ -2,9 +2,26 @@
 
 env_value() { fs env "$1" "$2"; }
 
+candidate_mode() {
+  if [ "$ROLE" = bot ]; then fs bot-source "$1"; else printf '%s\n' files; fi
+}
+
+installed_mounts() { fs bot-mounts "$APP_DIR/config.toml"; }
+
 create_configs() {
   local -a create=() args=() pass=() tty=()
-  local out name helper_key="" socket_dir="" v token="" probe=/dev/null
+  local out name helper_key="" socket_dir="" v token="" probe=/dev/null config_path host_source
+  for v in "${!SHAZZZBOT_RELAY_@}"; do
+    if [[ "$v" =~ ^SHAZZZBOT_RELAY_(URL|KEY|FINGERPRINT)(_|$) ]]; then
+      die "use SHAZZZBOT_RELAY instead of the old relay connection variables"
+    fi
+  done
+  if [ -n "${1:-}" ]; then
+    if [ ! -f "$1/.env" ] || { [ "$ROLE" = bot ] && [ ! -f "$1/config.toml" ]; }; then
+      die "recorded installation needs an existing configuration; restore it before replacing the deployment"
+    fi
+    return 0
+  fi
   [ -f "$APP_DIR/.env" ] || create+=(--create .env)
   if [ "$ROLE" = bot ]; then
     if [ -e "$APP_DIR/config.toml" ] && [ ! -f "$APP_DIR/config.toml" ]; then
@@ -19,6 +36,9 @@ create_configs() {
   [ "$MODE" = setup ] || [ "$ACTION" = repair ] || die "$APP_DIR lacks .env or config.toml; an upgrade never creates them"
   if dry; then
     plan "start the configuration questions and create: ${create[*]//--create /}"
+    if [ "$ROLE" = bot ] && [ ! -f "$APP_DIR/config.toml" ]; then
+      plan "choose an Unraid host source (default: files)"
+    fi
     return 0
   fi
   mark_mutation
@@ -51,8 +71,8 @@ create_configs() {
     helper_key="$(env_value "$APP_DIR/.env" SHAZZZBOT_HELPER_KEY)"
   fi
   for v in SHAZZZBOT_DISCORD_TOKEN SHAZZZBOT_APP_ID SHAZZZBOT_GUILD_ID SHAZZZBOT_STATUS_CHANNEL_ID \
-      SHAZZZBOT_AUDIT_CHANNEL_ID SHAZZZBOT_COMMANDS_CHANNEL_ID SHAZZZBOT_TIMEZONE SHAZZZBOT_UPS SHAZZZBOT_RELAY_URL \
-      SHAZZZBOT_RELAY_KEY SHAZZZBOT_RELAY_FINGERPRINT SHAZZZBOT_RELAY_ALLOW SHAZZZBOT_RELAY_KEYS SHAZZZBOT_HELPER_KEY \
+      SHAZZZBOT_AUDIT_CHANNEL_ID SHAZZZBOT_COMMANDS_CHANNEL_ID SHAZZZBOT_TIMEZONE SHAZZZBOT_UPS SHAZZZBOT_RELAY \
+      SHAZZZBOT_RELAY_ALLOW SHAZZZBOT_RELAY_KEYS SHAZZZBOT_HELPER_KEY \
       SHAZZZBOT_HELPER_SOCKET_DIR SHAZZZBOT_SET_ICON DISCORD_TOKEN SHAZZZBOT_NETDATA_URL SHAZZZBOT_JELLYFIN_URL \
       SHAZZZBOT_JELLYFIN_KEY SHAZZZBOT_RESTART_ALLOW SHAZZZBOT_PERMS_ADMIN_ROLES SHAZZZBOT_PERMS_OPERATE_ROLES \
       SHAZZZBOT_PERMS_VIEW_ROLES; do
@@ -85,6 +105,24 @@ create_configs() {
       -v "$SRC/config.example.toml:/setup/config.example.toml:ro" -v "$out:/out" \
       "$(wizard_image)" python -I -B /setup/setup_config.py "${args[@]}" || die "configuration not created"
   fi
+  config_path="$out/config.toml"
+  [ -f "$config_path" ] || config_path="$APP_DIR/config.toml"
+  if [ -f "$out/.env" ] || [ -f "$out/config.toml" ]; then
+    host_source="$(candidate_mode "$config_path")" || die "cannot read the candidate host source"
+    if [ "$host_source" = api ]; then
+      for name in .env config.toml; do
+        [ -f "$out/$name" ] && continue
+        if [ "$name" = .env ]; then
+          fs read-private-env "$APP_DIR/$name" "$(id -u)" | fs write "$out/$name" || die "cannot stage current environment"
+        else fs read "$APP_DIR/$name" | fs write "$out/$name" || die "cannot stage current configuration"; fi
+      done
+      validate_candidate "$out" prepare
+    elif [ "$ROLE" = bot ] && [ "$HELPER" = yes ] && [ ! -f "$APP_DIR/.env" ] && [ -f "$out/.env" ]; then
+      install_helper full "$out/.env"
+      if [ -f "$out/config.toml" ]; then helper_wire_env "$out" attach
+      else helper_wire_env "$out"; fi
+    fi
+  fi
   fs save-answers "$BACKUP_ROOT" "$out" "$APP_DIR" "$ROLE" "$METHOD" || die "cannot preserve wizard answers"
   for name in .env config.toml; do
     [ -f "$out/$name" ] || continue
@@ -104,17 +142,23 @@ create_configs() {
 }
 
 ensure_dirs() {
-  local dir gid data_uid
-  if [ ! -d "$APP_DIR/data" ]; then
-    if dry; then plan "mkdir $APP_DIR/data"; else
-      fs mkdir "$APP_DIR/data" || die "cannot create the data directory"
-      if [ "$REQUIRE_ROOT" = 1 ]; then chown "$BOT_UID" -- "$APP_DIR/data"; fi
+  local dir gid data_uid profile
+  if [ "${DATA_REPLACEMENT:-0}" = 0 ]; then
+    if [ ! -d "$APP_DIR/data" ]; then
+      [ -z "${ST_REF:-}" ] || die "recorded installation data directory is missing: $APP_DIR/data"
+      if dry; then plan "mkdir $APP_DIR/data"; else
+        fs mkdir "$APP_DIR/data" || die "cannot create the data directory"
+        ledger "$APP_DIR/data" created
+        if [ "$REQUIRE_ROOT" = 1 ]; then chown "$BOT_UID" -- "$APP_DIR/data"; fi
+      fi
     fi
+    data_uid="$(id -u)"
+    [ "$REQUIRE_ROOT" != 1 ] || data_uid="$BOT_UID"
+    dry || fs data-directory "$APP_DIR/data" "$data_uid" || die "untrusted data directory"
   fi
-  data_uid="$(id -u)"
-  [ "$REQUIRE_ROOT" != 1 ] || data_uid="$BOT_UID"
-  dry || fs data-directory "$APP_DIR/data" "$data_uid" || die "untrusted data directory"
   [ "$ROLE" = bot ] || return 0
+  profile="$(installed_mounts)" || die "cannot read the bot mount policy"
+  [ "$profile" != api ] || return 0
   dir="$(env_value "$APP_DIR/.env" HELPER_SOCKET_DIR)"
   [ "$dir" = "$WORK_ROOT/socket" ] || die "HELPER_SOCKET_DIR must be $WORK_ROOT/socket"
   gid="$(env_value "$APP_DIR/.env" HELPER_GID)"
@@ -123,3 +167,97 @@ ensure_dirs() {
 
 }
 
+
+select_method() {
+  local m answer n
+  local -a avail=() names
+  read -r -a names <<< "$([ "$ROLE" = relay ] && echo "$METHODS_RELAY" || echo "$METHODS_BOT")"
+  [ -z "$METHOD" ] || [[ " ${names[*]} " == *" $METHOD "* ]] || die "method $METHOD is not offered for a $ROLE node"
+  while :; do
+    run_probes
+    print_table
+    avail=()
+    for m in "${names[@]}"; do
+      [ -z "$(missing "$m")" ] && avail+=("$m")
+    done
+    if [ -n "$METHOD" ]; then
+      [ -z "$(missing "$METHOD")" ] && return 0
+      say "method $METHOD needs: $(missing "$METHOD")"
+      [ "$UNATTENDED" = 0 ] || die "missing prerequisites for $METHOD: $(missing "$METHOD"); see the table above"
+    elif [ "$UNATTENDED" = 1 ]; then
+      die "--unattended needs --method (available now: ${avail[*]:-none})"
+    fi
+    printf '\nInstall methods:\n'
+    n=0
+    for m in "${names[@]}"; do
+      if [[ " ${avail[*]} " == *" $m "* ]]; then
+        n=$((n + 1))
+        printf '  %s) %s\n' "$n" "$m"
+      else
+        printf '  -  %s (needs: %s)\n' "$m" "$(missing "$m")"
+      fi
+    done
+    answer="$(ask_line "Choose a number, r to recheck, or c to cancel:")" || exit 1
+    case "$answer" in
+      r|R) continue ;;
+      c|C) die "setup cancelled" ;;
+      *)
+        if [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le "${#avail[@]}" ]; then
+          METHOD="${avail[$((answer - 1))]}"
+          return 0
+        fi
+        warn "not a choice: $answer" ;;
+    esac
+  done
+}
+
+select_helper() {
+  local answer installed=0
+  if [ "$ROLE" = relay ]; then
+    HELPER=no
+    return 0
+  fi
+  [ "$HELPER" = no ] && return 0
+  if [ -e "$HELPER_DIR" ] || [ -L "$HELPER_DIR" ] || [ -e "$HOOK_DIR/script" ] || [ -L "$HOOK_DIR/script" ]; then
+    installed="$(helper_inspect installed "$HELPER_DIR")" || die "cannot verify the installed helper"
+  fi
+  if [ "$HELPER" = ask ] && [ "$installed" = 0 ] && { [ "$MODE" = upgrade ] || [ "$UNATTENDED" = 1 ] || dry; }; then
+    HELPER=no
+    return 0
+  fi
+  while :; do
+    if [ -z "$(missing helper)" ]; then
+      if [ "$HELPER" = ask ] && [ "$installed" = 0 ]; then
+        if confirm "Install the optional host helper (Tasks section and UPS settings)?" n; then
+          HELPER=yes
+        else
+          HELPER=no
+        fi
+      else
+        HELPER=yes
+      fi
+      return 0
+    fi
+    say "the host helper needs: $(missing helper); see the table above"
+    if [ "$UNATTENDED" = 1 ]; then
+      [ "$HELPER" = yes ] && die "--helper given, but the helper prerequisites are missing"
+      warn "host helper update skipped"
+      HELPER=no
+      return 0
+    fi
+    answer="$(ask_line "Helper: s to skip it, r to recheck, or c to cancel:")" || exit 1
+    case "$answer" in
+      s|S) HELPER=no; return 0 ;;
+      r|R) run_probes; print_table ;;
+      c|C) die "setup cancelled" ;;
+    esac
+  done
+}
+
+run_migration() {
+  trust_install
+  trust_identity
+  assert_resources
+  capture_images
+  migrate_configuration
+}

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
@@ -74,6 +73,14 @@ def test_build_is_reproducible_stdlib_only_and_runs_without_an_extension(tmp_pat
     assert "--check" in result.stdout and "--update" in result.stdout
 
 
+def test_builder_refuses_an_entry_without_the_embedded_trust_parser_anchor(tmp_path):
+    entry, parser = tmp_path / "entry.py", tmp_path / "parser.py"
+    entry.write_text("pass\n")
+    parser.write_text("TRUST_FORMAT = 1\n")
+    with pytest.raises(ValueError, match="no trust parser"):
+        build_helper.entry_source(entry, parser)
+
+
 def test_builder_cli_prints_one_artifact_hash(tmp_path, monkeypatch, capsys):
     output = tmp_path / "helper.pyz"
     monkeypatch.setattr(sys, "argv", ["build_helper.py", str(output)])
@@ -105,7 +112,10 @@ def test_cli_default_config_resolves_the_appdata_home(setup, monkeypatch, capsys
     monkeypatch.setattr(cli, "artifact_path", lambda: runtime)
     monkeypatch.setattr(sys, "argv", ["script", "--check"])
     cli.main()
-    assert capsys.readouterr().out == "enabled: hello \n"
+    assert capsys.readouterr().out.splitlines() == [
+        "enabled: hello (profile: full)",
+        "available read families: tasks telemetry ups_shutdown vms",
+    ]
 
 
 def test_archive_validation_compiles_every_module_without_executing(tmp_path):
@@ -163,6 +173,7 @@ def test_archive_version_cannot_be_duplicated_or_a_symlink(tmp_path):
         link = zipfile.ZipInfo("VERSION")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
         archive.writestr(link, b"0.2.0\n")
+        archive.writestr("TRUST_FORMAT", b"1\n")
         archive.writestr("__main__.py", b"pass\n")
         archive.writestr("helper/constants.py", b"pass\n")
     with pytest.raises(ValueError, match="archive member"):
@@ -192,8 +203,17 @@ def test_archive_symlinks_corruption_and_invalid_version_are_refused(tmp_path):
 
 
 def test_manual_update_replaces_one_archive_and_keeps_previous_archive(helper, monkeypatch):
+    from shazzzbot.helper import footprint, hooktrust
+    from tests.test_helper_support import repin_config
+
     build_helper.build(helper.path)
     original = helper.path.read_bytes()
+    body = footprint.HOOK.read_bytes()
+    trust = hooktrust.parse_hook(body, str(helper.path.parent), str(footprint.HOOK))
+    storage.write_private(footprint.HOOK, hooktrust.replace_hook(body, str(helper.path.parent), str(footprint.HOOK),
+                          [hashlib.sha256(original).hexdigest()], trust["CONFIG_SHA256"]))
+    footprint.record_identity(helper.path.parent, helper.cfg["_install_id"])
+    helper.cfg.pop("_hook_sha256", None)
     policy = json.loads(Path(helper.cfg["installation_policy"]).read_bytes())
     policy["sha256"] = hashlib.sha256(original).hexdigest()
     storage.write_private(Path(helper.cfg["installation_policy"]), json.dumps(policy).encode())
@@ -203,51 +223,36 @@ def test_manual_update_replaces_one_archive_and_keeps_previous_archive(helper, m
     data = archive_bytes(version=next_version)
     digest = hashlib.sha256(data).hexdigest()
     response.read = lambda n: data
-    helper.cfg["update_sha256"] = digest
-    helper.cfg["update_version"] = next_version
+    repin_config(helper.cfg, update_sha256=digest, update_version=next_version)
     updates.update(helper.cfg, helper.path, digest)
     assert helper.path.read_bytes() == data
     assert Path(str(helper.path) + ".prev").read_bytes() == original
     assert artifact.source_version(original, helper.path) == constants.VERSION
     assert artifact.source_version(data, helper.path) == next_version
-    assert updates.wait_update.call_args.args[0] is helper.cfg
-    assert updates.wait_update.call_args.args[1].name == "update.result"
-    assert updates.wait_update.call_args.args[2:] == (digest, helper.cfg["action_timeout"] + 35)
+    assert updates._send.call_args_list[0].args[1]["event"] == "PREPARE"
+    assert updates._send.call_args_list[1].args[1]["event"] == "COMMIT"
 
 
-@pytest.mark.parametrize("ready", [False, True])
-def test_reexec_starts_a_zipapp_and_rolls_back_the_whole_artifact(tmp_path, monkeypatch, ready):
-    import builtins
-    import importlib.util
-    import os
-    import signal
+def test_bundle_refuses_an_entry_aliased_to_a_distinct_output_directory(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "source"
+    (source / "shazzzbot").mkdir(parents=True)
+    (source / "shazzzbot/helper").symlink_to(root / "shazzzbot/helper", target_is_directory=True)
+    output = tmp_path / "dist"
+    output.mkdir()
+    target = output / "shazzzbot-helper-unraid.py"
+    original = (root / target.name).read_bytes()
+    target.write_bytes(original)
+    (source / target.name).symlink_to(target)
+    with pytest.raises(ValueError, match="entry output must differ"):
+        build_helper.bundle(output, "v" + constants.VERSION, "a" * 40, source / "shazzzbot/helper")
+    assert target.read_bytes() == original
+    assert not (output / "helper-unraid.json").exists()
 
-    path, result = tmp_path / "helper.pyz", tmp_path / "socket/update.result"
-    result.parent.mkdir(mode=0o750)
-    config = tmp_path / "config.json"
-    storage.write_private(config, b'{"format":1}')
-    old = archive_bytes(version="0.1.0")
-    storage.write_private(Path(str(path) + ".prev"), old, 0o700)
-    storage.write_private(tmp_path / "policy.json",
-                          json.dumps({"format": 1, "sha256": hashlib.sha256(old).hexdigest()}).encode())
-    source = ('import builtins, hashlib, pathlib, sys\n'
-              'builtins._shazzzbot_ready(hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest())\n') \
-        if ready else 'raise RuntimeError("startup failed")\n'
-    storage.write_private(path, archive_bytes(main=source), 0o700)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    monkeypatch.setattr(sys, "argv", ["-c", str(path), str(config), digest, str(result)])
-    monkeypatch.setattr(builtins, "_shazzzbot_ready", None, raising=False)
-    execute = Mock()
-    monkeypatch.setattr(os, "execve", execute)
-    monkeypatch.setattr(signal, "signal", Mock())
-    monkeypatch.setattr(signal, "alarm", Mock())
-    guard = tmp_path / "guard.py"
-    guard.write_text(updates.REEXEC)
-    spec = importlib.util.spec_from_file_location("helper_guard", guard)
-    assert spec is not None and spec.loader is not None
-    spec.loader.exec_module(importlib.util.module_from_spec(spec))
-    assert json.loads(result.read_bytes()) == {"ok": ready, "sha256": digest}
-    assert execute.call_count == (0 if ready else 1)
-    if not ready:
-        assert path.read_bytes() == old
-        assert execute.call_args.args[1][1:3] == ["-I", "-B"]
+
+@pytest.mark.parametrize("trust_format", [False, True, 0, 3, "2"])
+def test_builder_refuses_an_unsupported_trust_format_before_writing(tmp_path, trust_format):
+    archive = tmp_path / "helper.pyz"
+    with pytest.raises(ValueError, match=r"^invalid build trust format$"):
+        build_helper.build(archive, trust_format=trust_format)
+    assert not archive.exists()

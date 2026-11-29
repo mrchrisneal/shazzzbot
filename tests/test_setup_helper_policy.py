@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_helper_support import hook_bytes
+
 
 @pytest.mark.parametrize("kind", ["absent", "empty", "pinned", "unrelated-file", "altered-script",
                                   "unreadable", "mismatched-policy"])
@@ -16,7 +18,7 @@ def test_helper_hook_accepts_only_empty_or_current_managed_entries(tmp_path, kin
     if kind == "unrelated-file":
         (entry / "unrelated.txt").write_text("keep this file")
     if kind in {"pinned", "altered-script", "unreadable", "mismatched-policy"}:
-        body = b"verified hook"
+        body = hook_bytes(home, entry / "script", b"config", ["a" * 64])
         (entry / "script").write_bytes(body if kind != "altered-script" else b"unrelated user command\n")
         (entry / "script").chmod(0o600)
         identity = {"format": 1, "install_id": "a" * 32, "hook": str(entry / "script"),
@@ -32,21 +34,31 @@ def test_helper_hook_accepts_only_empty_or_current_managed_entries(tmp_path, kin
     script = '''
 source "$1"
 HELPER_DIR="$2" HOOK_DIR="$3"
-manage="$5"
 die() { printf '%s\\n' "$1" >&2; exit 1; }
-if [ "$4" = unreadable ]; then fs() { return 1; }; else fs() { python3 "$manage" "$@"; }; fi
+manage() {
+  python3 -c 'import sys
+from pathlib import Path
+from shazzzbot.helper import footprint
+from tools import setup_files, setup_manage
+footprint.HOOK = Path(sys.argv[1]) / "script"
+footprint.open_home = lambda path: setup_files.opened(path, directory=True)
+setup_manage.manage(sys.argv[2:])' "$HOOK_DIR" "$@"
+}
+if [ "$4" = unreadable ]; then fs() { return 1; }; else fs() { manage "$@"; }; fi
 check_helper_launcher
 '''
     result = subprocess.run(["bash", "-c", script, "policy", str(Path("tools/setup_install_helper.sh").resolve()),
-                             str(home), str(entry), kind, str(Path("tools/setup_manage.py").resolve())],
+                             str(home), str(entry), kind],
                             check=False, capture_output=True, text=True, timeout=10)
     assert result.returncode == (0 if kind in {"absent", "empty", "pinned"} else 1), result.stderr
     if kind == "unrelated-file":
         assert "entry contains unidentified files" in result.stderr
         assert (entry / "unrelated.txt").read_text() == "keep this file"
     elif kind == "altered-script":
-        assert "helper hook does not match its identity" in result.stderr
+        assert "ValueError: helper hook does not match its identity" in result.stderr
         assert (entry / "script").read_bytes() == b"unrelated user command\n"
     elif kind in {"unreadable", "mismatched-policy"}:
         assert "existing helper policy leaves its private home" in result.stderr
+        if kind == "mismatched-policy":
+            assert "ValueError: helper installation identity does not match this directory" in result.stderr
     assert not result.stdout

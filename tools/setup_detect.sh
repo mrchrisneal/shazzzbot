@@ -20,11 +20,13 @@ resolve_paths() {
     else APP_DIR=/mnt/user/appdata/shazzzbot; fi
   fi
   APP_DIR="$(fs path "$APP_DIR")" || die "invalid bot directory"
-  if [[ "$APP_DIR/" = /mnt/user/* ]]; then
-    APP_DIR="$(fs resolve-helper "$APP_DIR")" || die "cannot resolve appdata to its mounted pool"
+  if [[ "$APP_DIR/" = /mnt/user/* || "$APP_DIR/" = /mnt/user0/* ]]; then
+    APP_DIR="$(fs data-resolve "$APP_DIR")" || die "cannot resolve appdata to its mounted pool"
   fi
   LOGICAL_DIR="$APP_DIR"
-  BACKUP_ROOT="${BACKUP_REQUEST:-$APP_DIR/backups}"
+  BACKUP_ROOT="$(fs path "${BACKUP_REQUEST:-$APP_DIR/backups}")" || die "invalid backup directory"
+  [[ "$APP_DIR/" != "$BACKUP_ROOT"/* && "$HELPER_DIR/" != "$BACKUP_ROOT"/* ]] \
+    || die "the backup directory $BACKUP_ROOT must not hold the bot or helper directory"
   PROJECT=shazzzbot
   # shellcheck disable=SC2034 # read by compose in setup_deploy.sh; reviewed 2026-11
   [ "$ROLE" != relay ] || PROJECT=shazzzbot_relay
@@ -75,7 +77,7 @@ find_install() {
 
 detect_installs() {
   local report kind value found_dir="" found_role="" found_method=""
-  report="$(fs detect "$APP_DIR" "$HELPER_DIR" "$HOOK_DIR" "$IMAGE" "$VERSION_TAG" "$ROLE" "$UNRAID_MARKER")" \
+  report="$(fs detect "$APP_DIR" "$HELPER_DIR" "$HOOK_DIR" "$IMAGE" "${VERSION_TAG:-$OWN_TAG}" "$ROLE" "$UNRAID_MARKER")" \
     || die "cannot inspect existing installations; nothing changed"
   while IFS=$'\t' read -r kind value; do
     case "$kind" in

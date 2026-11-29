@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import setup_shkit as harness
 from tests import test_setup_helper_install as installation
-from tests import test_setup_sh as harness
 
 env = harness.env
 install = installation.install

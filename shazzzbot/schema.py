@@ -8,9 +8,11 @@ import re
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import Any
 
-SECTIONS = ("system", "history", "disks", "services", "docker", "apps", "tasks", "forges")
+SECTIONS = ("system", "history", "disks", "services", "docker", "apps", "vms", "tasks", "forges", "events")
 MODES = ("text", "embed", "image")
+VM_STATES = ("running", "paused", "stopped")
 HEAVY_KINDS = ("parity", "file_integrity", "appdata_backup_plugin", "appdata_backup_script")
+COLLECTORS = ("docker", "ups", "netdata", "jellyfin", "forges", "services", "release", "speedtest")
 MISSING = object()
 
 
@@ -65,6 +67,17 @@ def table(description: str, ref: str, value: Any = MISSING, **options: Any) -> F
 
 ID = integer("Discord id.", minimum=1)
 NAME = text("Name.")
+UNRAID_KEY_ENV = "UNRAID_API_KEY"
+BOOTSTRAP = ('d=$(mktemp -d) && cd "$d" && curl -fsSLO '
+             "https://github.com/mrchrisneal/shazzzbot/releases/latest/download/shazzzbot.sh && bash shazzzbot.sh")
+
+
+def update_command(helper: bool = False) -> str:
+    return f"{BOOTSTRAP} upgrade" + (" --helper" if helper else "")
+
+
+HOST_SOURCES: tuple[str, ...] = ("files",)
+API_LATER = "Reserved for API mode, which is not available in this release."
 ENV_NAME = text("Name of an environment variable.", MISSING, required=True,
                 pattern=r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 REPO = text("Repository as owner/name.", pattern=r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
@@ -75,7 +88,8 @@ THRESHOLDS = {
     "temp": Field("threshold", "CPU temperature.", [80, 95], unit="C"),
     "disk_full": Field("threshold", "Disk space used.", [90, 95], unit="percent"),
     "hdd_temp": Field("threshold", "Hard disk temperature.", [45, 55], unit="C"),
-    "ssd_temp": Field("threshold", "SSD temperature.", [60, 70], unit="C"),
+    "ssd_temp": Field("threshold", "SATA SSD temperature.", [60, 70], unit="C"),
+    "nvme_temp": Field("threshold", "NVMe drive temperature.", [70, 80], unit="C"),
     "disk_busy": Field("threshold", "Time a disk is busy. One number sets warning only.", 95, unit="percent"),
 }
 TASKS = {
@@ -89,12 +103,15 @@ TASKS = {
 }
 SCHEMAS: dict[str, dict[str, Field]] = {
     "config": {
-        "config_format": integer("Configuration format.", 1, required=True, minimum=1, maximum=1),
+        "config_format": integer("Configuration format.", 2, required=True, minimum=2, maximum=2),
         "guild_id": integer("Discord server id.", required=True, minimum=1, example=0),
         "audit_channel_id": integer("Audit channel id. Zero disables the channel.", None, minimum=0, nullable=True,
                                     example=0, example_active=True),
-        "commands_channel_id": integer("Extra slash-command channel id. Zero disables it.", None,
+        "commands_channel_id": integer("Only channel for slash commands. Unset or zero uses the output channels.", None,
                                        minimum=0, nullable=True, example=0, example_active=True),
+        "cleanup_hours": integer("Delete messages older than this many hours from board and commands channels. "
+                                 "This includes messages from other users. Zero (the default) disables cleanup.",
+                                 0, minimum=0, maximum=336, unit="hours"),
         "blowup_user_id": integer("User to ping with /blowup. Zero disables it.", 0, minimum=0),
         "interval": integer("Seconds between host samples.", 10, minimum=5, unit="seconds"),
         "edit_every": integer("Default time between edits of a message without images.", 60, minimum=5,
@@ -106,6 +123,14 @@ SCHEMAS: dict[str, dict[str, Field]] = {
                           choices=("debug", "info", "warning", "error")),
         "debug_hours": integer("Hours that debug logging stays on after a start, then info. Zero keeps it on.",
                                24, minimum=0, maximum=168, unit="hours"),
+        "vms": table("VM display filters. The allowlist does not authorize actions.", "vms", example_active=False),
+        "events": table("Optional notification history.", "events", example_active=False),
+        "collectors": table("Collector switches and log levels. Changes need a restart.", "collectors",
+                            example_active=False),
+        "burst_commands": integer("Commands from one account inside burst_seconds that post a flag to the audit "
+                                  "channel. Zero turns the check off. Changes need a restart.", 10, minimum=0,
+                                  maximum=100),
+        "burst_seconds": integer("Window for burst_commands.", 60, minimum=1, maximum=3600, unit="seconds"),
         "timezone": text("IANA time zone for displayed times.", "UTC", editable=True),
         "green_ok": flag("Use a green dot for healthy rows.", editable=True),
         "order": sequence("Section order. Unlisted sections follow.", text("Section.", choices=SECTIONS),
@@ -113,10 +138,14 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "history": table("Chart history.", "history", example_active=True),
         "system": table("System card text.", "system", example_active=True, editable=True),
         "host": table("Read-only host access.", "host", example_active=True),
+        "unraid_api": table(API_LATER, "unraid_api", example_active=False),
         "jellyfin": table("Jellyfin now-playing. Requires JELLYFIN_KEY.", "jellyfin", example_active=True),
+        "speedtest": table("Speedtest Tracker latest result. Requires SPEEDTEST_KEY.", "speedtest",
+                           example_active=True),
         "ups": table("Read-only NUT UPS.", "ups", example_active=False),
         "netdata": table("Netdata alarms.", "netdata", example_active=True),
-        "tasks": table("Scheduled and running tasks. Running-task colors do not add alerts.", "tasks",
+        "tasks": table("Scheduled and running tasks. Running-task colors do not add alerts. "
+                       "Manual integrity checks can join the current run's progress count.", "tasks",
                        example_active=True, editable=True),
         "services": table("Container and external service checks.", "services", example_active=True),
         "restarts": table("Container restarts by /docker.", "restarts", example_active=True),
@@ -129,11 +158,7 @@ SCHEMAS: dict[str, dict[str, Field]] = {
                                {k: v.default for k, v in THRESHOLDS.items()}, editable=True),
         "perms": table("Command permissions. Unlisted users and roles have no tier.", "perms"),
         "node_updates": table("Trusted terminal commands printed by /update. The bot never runs them.", "node_updates",
-                              example={"bot": {"hostname": "server.example.com", "run_on": "server.example.com",
-                                               "command": "d=$(mktemp -d) && curl -fsSL https://github.com/"
-                                               "mrchrisneal/shazzzbot/releases/latest/download/source.tar.gz"
-                                               " | tar -xz -C $d --strip-components=1"
-                                               " && bash $d/setup.sh --upgrade"}}),
+                              example={"bot": {"hostname": "server.example.com", "command": update_command()}}),
         "preview": table("Authenticated config preview. Omit it to disable the page.", "preview", None, nullable=True),
         "outputs": sequence("One block per output channel. Channel ids must be different.",
                             table("Output.", "outputs"), required=True, min_length=1,
@@ -160,6 +185,25 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "user": text("Login name. Omit both credentials to generate a login.", pattern=r"[A-Za-z0-9_.-]{0,64}"),
         "password_hash": text("Password hash from python -m shazzzbot.preview hash.", sensitive=True),
     },
+    "vms": {
+        "allow": sequence("Exact VM names to show and suggest. Empty shows all names.",
+                          text("VM name.", min_length=1, max_length=128), unique=True),
+        "states": sequence("States to show. Stopped includes other libvirt states.",
+                           text("VM state.", choices=VM_STATES), list(VM_STATES), unique=True),
+    },
+    "events": {
+        "enabled": flag("Show the Events section."),
+        "shown": integer("Entries kept and shown.", 10, minimum=1, maximum=20),
+        "notifications": text("Read-only Unraid notifications directory. Empty skips Unraid notifications.",
+                              "/host/notifications"),
+    },
+    "collectors": {
+        "disabled": sequence("Collectors that never run. /botstats lists them as disabled.",
+                             text("Collector.", choices=COLLECTORS), unique=True),
+        "log_levels": table("Log level per collector. Debug expires after debug_hours.", "collector_levels"),
+    },
+    "collector_levels": {name: text("Collector log level.", "info", choices=("debug", "info", "warning", "error"))
+                         for name in COLLECTORS},
     "history": {
         "days": integer("History retained in the data volume.", 7, minimum=1, maximum=7, unit="days"),
     },
@@ -168,13 +212,26 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "subtitle": text("System card subtitle.", editable=True),
     },
     "host": {
+        "source": text("Host data source. Changes need a restart.", "files", choices=HOST_SOURCES),
         "root": text("Read-only host mount.", "/host"),
         "emhttp": text("Read-only emhttp data directory.", "/host/emhttp"),
         "docker_proxy": text("Docker socket proxy URL. Omit it to disable Docker checks.", None, nullable=True,
                              example="http://docker-proxy:2375", example_active=True),
     },
+    "unraid_api": {
+        "url": text(API_LATER),
+        "tls_name": text(API_LATER),
+        "tls_sha256": text(API_LATER),
+    },
     "jellyfin": {
         "url": text("Jellyfin base URL. Requires JELLYFIN_KEY."),
+        "allow_http": flag("Allow the Jellyfin key to be sent over unencrypted HTTP."),
+    },
+    "speedtest": {
+        "url": text("Speedtest Tracker base URL. Empty disables the row.", pattern=r"(https?://[^\s/@]+(/[^\s@]*)?)?"),
+        "allow_http": flag("Allow Speedtest Tracker keys to be sent over unencrypted HTTP."),
+        "stale_hours": integer("Hours without a new result before the row warns.", 12, minimum=1, maximum=168,
+                               unit="hours"),
     },
     "ups": {
         "target": text("Read-only NUT target as name@host[:port]. The default port is 3493.",
@@ -210,29 +267,40 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "expect": text("Text that an HTTP response must contain."),
         "public_url": text("Public HTTP or HTTPS URL, checked through a relay when configured."),
         "vpn_url": text("VPN HTTP or HTTPS probe URL."),
+        "tls_name": text("TLS certificate name for local and VPN HTTPS probes. This keeps CA verification."),
+        "tls_sha256": text("Leaf certificate SHA-256 in hex for local and VPN HTTPS probes. "
+                           "This replaces CA verification.", pattern=r"(?:[0-9a-fA-F]{64})?"),
         "tcp": text("Local TCP target as host:port or [IPv6]:port."),
         "vpn_tcp": text("VPN TCP target."),
         "public_tcp": text("Public TCP target, checked through a relay when configured."),
         "every": integer("Check period. External checks need at least 60 seconds. Omit for the global cycle.",
                          None, nullable=True, minimum=1, unit="seconds", example=120),
+        "token_env": text("Environment variable, named CHECK_..., with a Bearer key for local and VPN URL probes. "
+                          "Keyed probes need a private, loopback or Tailscale IP and a 2xx reply.",
+                          pattern=r"(?:CHECK_[A-Z0-9_]{1,64})?"),
+        "allow_http": flag("Allow the check's key to be sent over unencrypted HTTP."),
     },
     "forges": {
         "type": text("Forge provider.", MISSING, required=True, choices=("forgejo", "github"), example="forgejo"),
         "url": text("Forge API base URL. Forgejo needs its server URL without /api/v1.",
                     default_by={"forgejo": "", "github": "https://api.github.com"}, example="https://forge.example.com"),
+        "allow_http": flag("Allow the forge token to be sent over unencrypted HTTP."),
         "token_env": replace(ENV_NAME, example="FORGEJO_TOKEN"),
         "repos": sequence("Tracked owner/name repositories.", REPO, min_length=1, max_length=10, required=True,
                           example=["owner/repository"]),
         "show": sequence("Features to show. The default includes every feature the provider supports.",
-                         text("Feature.", choices=("ci", "runs", "runners", "pushes", "issues")),
+                         text("Feature.", choices=("ci", "runs", "jobs", "vitals", "pushes", "issues")),
                          min_length=1, unique=True,
-                         default_by={"forgejo": ["ci", "runs", "runners", "pushes", "issues"],
+                         default_by={"forgejo": ["ci", "runs", "jobs", "vitals", "pushes", "issues"],
                                      "github": ["ci", "runs", "pushes", "issues"]}),
         "name": text("Display name. Do not include a private address.", max_length=64,
                      printable=True, nonblank=True, default_by={"forgejo": "Forgejo", "github": "GitHub"}),
         "system_row": flag("Add a short System row. At most one forge may enable it."),
-        "latest": integer("Maximum displayed items per activity list.", 5, minimum=1, maximum=5),
-        "pinned": sequence("Tracked repos shown first. They count toward latest.", REPO),
+        "latest": integer("Maximum displayed runs, jobs and combined pushes.", 5, minimum=1, maximum=5),
+        "pinned": sequence("Tracked repos shown first.", REPO),
+        "pushes": text("Pushes layout: per_repo shows a table per repo; combined shows the newest pushes across "
+                       "all repos in one table. Text output always uses combined.", "per_repo",
+                       choices=("per_repo", "combined")),
         "filter": table("Enabled activity kinds mapped to tracked repos to monitor.", "forge_filter"),
     },
     "helper": {
@@ -257,8 +325,21 @@ SCHEMAS: dict[str, dict[str, Field]] = {
 }
 SCHEMAS["render"] = {key: text("text, embed, or image.", "image", choices=MODES) for key in SECTIONS}
 SCHEMAS["perms"] = {key: table("Allowed users and roles.", "permission") for key in ("view", "operate", "admin")}
+SCHEMAS["perms"]["admin"] = table("Root admins. Only these may grant admin from Discord.", "permission")
+SCHEMAS["perm_group"] = {
+    "tier": text("Optional group tier.", MISSING, required=True, nullable=True, choices=("view", "operate", "admin")),
+    "users": sequence("Group users.", ID, required=True, max_length=25, unique=True),
+    "roles": sequence("Group roles.", ID, required=True, max_length=25, unique=True),
+    "grants": sequence("Exact command grants.", table("Grant.", "perm_grant"), required=True, max_length=50),
+}
+SCHEMAS["perm_grant"] = {
+    "command": text("Qualified command name.", MISSING, required=True,
+                    pattern=r"[a-z0-9][a-z0-9_-]{0,31}(?: [a-z0-9][a-z0-9_-]{0,31}){0,2}"),
+    "option": text("Exact option name.", MISSING, pattern=r"[a-z0-9][a-z0-9_-]{0,31}"),
+    "value": text("Exact option value.", MISSING, max_length=128),
+}
 SCHEMAS["forge_filter"] = {key: sequence("Repos to monitor.", REPO, min_length=1)
-                           for key in ("ci", "runs", "pushes", "issues")}
+                           for key in ("ci", "runs", "jobs", "pushes", "issues")}
 DYNAMIC = {
     "text_map": text("Display name."),
     "restart_groups": sequence("Container-name globs.", text("Container-name glob.", nonblank=True), min_length=1),
@@ -266,10 +347,14 @@ DYNAMIC = {
 }
 ENVIRONMENT = {
     "DISCORD_TOKEN": text("Discord bot token. Never put it in TOML.", MISSING, required=True, sensitive=True),
+    "UNRAID_API_KEY": text(API_LATER, sensitive=True),
     "JELLYFIN_KEY": text("Jellyfin API key.", sensitive=True),
-    "RELAY_URL": text("Relay HTTPS URL. Add _2, _3 and so on for more relays."),
-    "RELAY_KEY": text("Relay API key. Use the same suffix as its URL.", sensitive=True),
-    "RELAY_FINGERPRINT": text("Relay TLS certificate SHA-256. Use the same suffix as its URL."),
+    "SPEEDTEST_KEY": text("Speedtest Tracker API token (results:read; add speedtests:run for /speedtest run).",
+                          sensitive=True),
+    "SPEEDTEST_RUN_KEY": text("Optional second token with only speedtests:run. /speedtest run uses it instead of "
+                              "SPEEDTEST_KEY.", sensitive=True),
+    "RELAY": text("Secret relay pairing: https://host:port,key,fingerprint. Add _2, _3 and so on for more relays.",
+                  sensitive=True),
 }
 
 

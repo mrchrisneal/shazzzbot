@@ -1,0 +1,2 @@
+# Shazzzbot release signing key (OpenSSH allowed_signers format).
+shazzzbot-release namespaces="shazzzbot-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtnJBEK2NXn3aYsCjRCx0k9/srt1hru+v3hbQKLJUE8

@@ -1,4 +1,4 @@
-# Builds the bot image on a v* tag and pushes it to GHCR as :vX.Y.Z and :latest.
+# Builds the bot image on a v* tag, attests it, and leaves a draft release for the maintainer to sign.
 name: release
 
 on:
@@ -14,20 +14,41 @@ concurrency:
   queue: max
 
 jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
   image:
+    needs: check
     if: ${{ startsWith(github.server_url, 'https://github.com') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
-      actions: read
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install SBOM tool
+        run: |
+          set -euo pipefail
+          tools="$(mktemp -d "${RUNNER_TEMP:?}/release-sbom.XXXXXX")"
+          archive="$tools/trivy.tar.gz"
+          trivy_sha256='bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+          curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 100 --max-filesize 268435456 --output "$archive" \
+            https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          printf '%s  %s\n' "$trivy_sha256" "$archive" | sha256sum --check --strict --status || {
+            echo "Trivy tarball SHA-256 check failed" >&2
+            exit 1
+          }
+          tar -xzf "$archive" -C "$tools" trivy
+          printf 'TRIVY_BIN=%s\n' "$tools/trivy" >> "$GITHUB_ENV"
       - name: Build and push
+        id: build
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
@@ -37,43 +58,44 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
           export GH_TOKEN="$TOKEN"
-          checks="$(mktemp)"
-          notes="$(mktemp)"
-          release_info="$(mktemp)"
-          trap 'rm -f -- "$checks" "$notes" "$release_info"' EXIT
-          timeout 30 gh api \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&status=success&per_page=1" \
-            > "$checks"
-          python3 -m tools.release_check ci "$SHA" "$checks"
           version="$(python3 -m tools.release_check version VERSION)"
           python3 -m tools.release_check versions "$TAG" "$version" "$version" "$version"
-          python3 -m tools.release_check notes "$TAG" CHANGELOG.md > "$notes"
-          printf '\n%s\n' 'Development happens in a private repository. This repository receives one commit per release. It may not be monitored regularly, and pull requests are disabled until Shazzzbot is confirmed stable. Shazzzbot supports Unraid only. Support for other systems, platforms, and integrations depends on feedback.' >> "$notes"
+          python3 -m tools.release_check notes "$TAG" CHANGELOG.md > /dev/null
           if gh release view "$TAG" >/dev/null 2>&1; then
-            timeout 30 gh release view "$TAG" --json isDraft,assets \
-              --jq '{draft:.isDraft, assets:.assets}' > "$release_info"
-            python3 -m tools.release_check draft "$release_info"
+            echo "a release for $TAG already exists; delete the unsigned draft before rerunning" >&2
+            exit 1
           fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          stage="$image:staging-$SHA"
           export DOCKER_CONFIG
           DOCKER_CONFIG="$(mktemp -d)"
-          downloads="$(mktemp -d)"
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf -- "$DOCKER_CONFIG" "$downloads"; rm -f -- "$checks" "$notes" "$release_info"' EXIT
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf -- "$DOCKER_CONFIG"; rm -f -- app.tar' EXIT
           printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.version=$TAG" \
-            -t "$image:$TAG" .
-          bot_version="$(timeout 30 docker run --rm --network none --entrypoint python "$image:$TAG" \
+            -t "$stage" .
+          image_id="$(docker image inspect --format '{{.Id}}' "$stage")"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          bot_version="$(timeout 30 docker run --rm --network none --entrypoint python "$stage" \
             -c 'from shazzzbot import __version__; print(__version__)')"
-          python3 tools/build_helper.py --bundle-dir . --version "$TAG" --revision "$SHA"
-          helper_version="$(python3 -c 'import sys; sys.path.insert(0, "helper.pyz"); from helper import VERSION; print(VERSION)')"
+          python3 tools/build_helper.py --bundle-dir dist --version "$TAG" --revision "$SHA"
+          helper_version="$(python3 -c 'import sys; sys.path.insert(0, "dist/helper.pyz"); from helper import VERSION; print(VERSION)')"
           python3 -m tools.release_check versions "$TAG" "$version" "$bot_version" "$helper_version"
-          docker push "$image:$TAG"
-          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$TAG")"
+          git archive --format=tar --prefix=shazzzbot/ "$SHA" | gzip -n > dist/source.tar.gz
+          python3 -m tools.release_check source dist/source.tar.gz
+          rm -f -- dist/runtime.cdx.json
+          timeout -k 10 180 "${TRIVY_BIN:?}" image --image-src docker --format cyclonedx \
+            --output dist/runtime.cdx.json "$stage"
+          python3 -m tools.release_check sbom dist/runtime.cdx.json
+          [[ "$(docker image inspect --format '{{.Id}}' "$stage")" == "$image_id" ]] || {
+            echo "release stage image changed during SBOM generation" >&2
+            exit 1
+          }
+          docker push "$stage"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$stage")"
           [[ "$digest" =~ ^ghcr.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
-          git archive --format=tar --prefix=shazzzbot/ "$SHA" | gzip -n > source.tar.gz
           export RELEASE_IMAGE="$image:$TAG@${digest#*@}"
           python3 - <<'PY'
           import hashlib, json, os
@@ -82,39 +104,55 @@ jobs:
           data = dump({"version": os.environ["TAG"], "revision": os.environ["SHA"],
                        "image": os.environ["RELEASE_IMAGE"]}, 1)
           for name in ("source", "helper"):
-              path = Path("source.tar.gz" if name == "source" else "helper.pyz")
+              path = Path("dist") / ("source.tar.gz" if name == "source" else "helper.pyz")
               data[name + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-          data["platforms"] = {"unraid": hashlib.sha256(Path("helper-unraid.json").read_bytes()).hexdigest()}
-          Path("release.json").write_text(json.dumps(data, sort_keys=True) + "\n")
+          data["platforms"] = {"unraid": hashlib.sha256(Path("dist/helper-unraid.json").read_bytes()).hexdigest()}
+          Path("dist/release.json").write_text(json.dumps(data, sort_keys=True) + "\n")
           PY
-          sha256sum source.tar.gz helper.pyz helper-unraid.json shazzzbot-helper-unraid.py release.json > SHA256SUMS
+          container="$(docker create "$stage")"
+          docker cp "$container:/app" - > app.tar
+          docker rm "$container" >/dev/null
+          python3 -m tools.manifest build --app-tar app.tar --helper-dir dist --install-dir . --version "$TAG" \
+            --revision "$SHA" --image "$image@${digest#*@}" --out dist/files.json
+          cp -- shazzzbot.sh dist/
+          (cd dist && sha256sum source.tar.gz helper.pyz helper-unraid.json shazzzbot-helper-unraid.py \
+            release.json files.json runtime.cdx.json shazzzbot.sh > SHA256SUMS)
+          printf 'image=%s\ndigest=%s\n' "$image" "${digest#*@}" >> "$GITHUB_OUTPUT"
+      - name: Attest image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-name: ${{ steps.build.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: false
+          create-storage-record: false
+      - name: Attest release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Attest checksum list
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: dist/SHA256SUMS
+      - name: Draft release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
           export GH_TOKEN="$TOKEN"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --draft --latest=false --notes-file "$notes"
-          fi
+          notes="$(mktemp)"
+          release_info="$(mktemp)"
+          downloads="$(mktemp -d)"
+          trap 'rm -rf -- "$downloads"; rm -f -- "$notes" "$release_info"' EXIT
+          python3 -m tools.release_check notes "$TAG" CHANGELOG.md > "$notes"
+          printf '\n%s\n' 'Development happens in a private repository. This repository receives one commit per release. It may not be monitored regularly, and pull requests are disabled until Shazzzbot is confirmed stable. Shazzzbot supports Unraid only. Support for other systems, platforms, and integrations depends on feedback.' >> "$notes"
+          gh release create "$TAG" --verify-tag --draft --latest=false --notes-file "$notes"
+          gh release upload "$TAG" dist/source.tar.gz dist/helper.pyz dist/helper-unraid.json \
+            dist/shazzzbot-helper-unraid.py dist/release.json dist/files.json dist/runtime.cdx.json \
+            dist/shazzzbot.sh dist/SHA256SUMS
           timeout 30 gh release view "$TAG" --json isDraft,assets \
               --jq '{draft:.isDraft, assets:.assets}' > "$release_info"
-          python3 -m tools.release_check draft "$release_info"
-          gh release edit "$TAG" --draft --notes-file "$notes"
-          gh release upload "$TAG" source.tar.gz helper.pyz helper-unraid.json shazzzbot-helper-unraid.py \
-            release.json SHA256SUMS --clobber
-          timeout 30 gh release view "$TAG" --json isDraft,assets \
-              --jq '{draft:.isDraft, assets:.assets}' > "$release_info"
-          python3 -m tools.release_check assets "$release_info" .
+          python3 -m tools.release_check assets "$release_info" dist --draft
           timeout 180 gh release download "$TAG" --dir "$downloads"
-          python3 -m tools.release_check downloads . "$downloads"
-          gh release edit "$TAG" --draft=false --latest=false --notes-file "$notes"
-          unset GH_TOKEN
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          export GIT_CONFIG_VALUE_0
-          refs="$(git ls-remote --refs --tags origin)"
-          unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT
-          newest="$(printf '%s\n' "$refs" | sed -nE 's@.*refs/tags/(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$@\1@p' | sort -V | tail -1)"
-          if [ "$TAG" = "$newest" ]; then
-            docker tag "$image:$TAG" "$image:latest"
-            docker push "$image:latest"
-            GH_TOKEN="$TOKEN" gh release edit "$TAG" --latest
-          else
-            echo "Keeping latest on $newest instead of $TAG"
-          fi
+          python3 -m tools.release_check downloads dist "$downloads" --draft
+          echo "Draft $TAG is ready. Sign and publish it with tools/release_sign.sh."

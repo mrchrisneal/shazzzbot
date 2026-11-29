@@ -15,6 +15,7 @@ FAILURES = 3
 PROBE_EVERY = 900.0
 NOTICE_WAIT = 20.0
 _CHANNEL = re.compile(r"(?:^|/)channels/(\d+)(?:/|$)")
+_PathKey = int | tuple[str, str]
 
 
 class Blocked(Exception):
@@ -33,23 +34,27 @@ class _State:
 
 @dataclass(frozen=True)
 class Ticket:
-    channel: int | None
+    key: _PathKey
     global_state: _State
     local_state: _State
     global_probe: bool
     local_probe: bool
 
+    @property
+    def channel(self) -> int | None:
+        return self.key if isinstance(self.key, int) else None
+
 
 class Guard:
     def __init__(self) -> None:
         self._global = _State()
-        self._paths: dict[int, _State] = {}
+        self._paths: dict[_PathKey, _State] = {}
 
-    def begin(self, path: str) -> Ticket:
+    def begin(self, path: str, *, route: str | None = None) -> Ticket:
         path = urlsplit(path).path
         match = _CHANNEL.search(path)
-        channel = int(match[1]) if match else None
-        local = self._paths.setdefault(channel, _State()) if channel is not None else _State()
+        key = int(match[1]) if match else ("route", route if route is not None else path)
+        local = self._paths.setdefault(key, _State())
         now = time.monotonic()
         if self._global.blocked(now) or local.blocked(now):
             raise Blocked("Discord authorization path is paused")
@@ -58,7 +63,7 @@ class Guard:
         for state, probe in ((self._global, global_probe), (local, local_probe)):
             if probe:
                 state.probing, state.until = True, now + PROBE_EVERY
-        return Ticket(channel, self._global, local, global_probe, local_probe)
+        return Ticket(key, self._global, local, global_probe, local_probe)
 
     def finish(self, ticket: Ticket, status: int | None) -> bool:
         if ticket.global_state is not self._global:
@@ -68,12 +73,12 @@ class Guard:
                 state.probing = False
         if status is not None and 200 <= status < 300:
             for state in (ticket.global_state, ticket.local_state):
+                if state is ticket.local_state and ticket.channel is None \
+                        and state.failures >= FAILURES and not ticket.local_probe:
+                    continue
                 state.failures, state.until, state.probing = 0, 0.0, False
             return False
         if status not in (401, 403):
-            return False
-        if status == 403 and ticket.channel is None:
-            log.warning("Discord 403 on a route without a channel; authorization circuit unchanged")
             return False
         state = ticket.global_state if status == 401 else ticket.local_state
         opened = state.failures < FAILURES
@@ -85,9 +90,12 @@ class Guard:
             if status == 401:
                 log.error("Discord bot authorization blocked after %s 401 replies; probing every 15 minutes",
                           FAILURES)
-            else:
+            elif ticket.channel is not None:
                 log.error("Discord channel %s blocked after %s consecutive 403 replies; probing every 15 minutes",
                           ticket.channel, FAILURES)
+            else:
+                log.warning("Discord route blocked after %s consecutive 403 replies; probing every 15 minutes",
+                            FAILURES)
         return opened
 
     def blocked(self, channel_id: int | None = None) -> bool:
@@ -96,7 +104,7 @@ class Guard:
         return self._global.blocked(now) or local is not None and local.blocked(now)
 
     def check(self, ticket: Ticket) -> None:
-        local = self._paths.get(ticket.channel) if ticket.channel is not None else None
+        local = self._paths.get(ticket.key)
         for state, owner, probe in ((self._global, ticket.global_state, ticket.global_probe),
                                     (local, ticket.local_state, ticket.local_probe)):
             if state is not None and state.failures >= FAILURES \

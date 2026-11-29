@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,7 +9,67 @@ import pytest
 
 from shazzzbot import board_delivery as bd
 from shazzzbot import boards, delivery, panel
-from tests.test_bot import PANEL, channel, edited, make_bot, not_found, wire
+from tests.botkit import PANEL, channel, edited, make_bot, not_found, wire
+
+
+@pytest.mark.parametrize("gate", ["nothing", "retry", "spacing", "cadence", "media_lock", "queue", "budget"])
+def test_send_reports_the_gate_that_prevented_the_upload(tmp_path, monkeypatch, caplog, gate):
+    bot = make_bot(tmp_path)
+    message = bot.main
+    message.msg = SimpleNamespace(edit=AsyncMock())
+    message.expected = ("system",)
+    monkeypatch.setattr(delivery, "keys", lambda *_args: ("system",))
+    blocker = MagicMock(return_value=gate if gate in {"nothing", "retry", "spacing", "cadence"} else None)
+    monkeypatch.setattr(delivery, "blocker", blocker)
+    monkeypatch.setattr(delivery, "next_upload", lambda *_args: None if gate == "queue" else message)
+    monkeypatch.setattr(delivery, "message_schedule", lambda *_args: {delivery.identity(message): [1800000100]})
+    monkeypatch.setattr(delivery, "prepare", lambda _bot, _message, embeds, _upload: embeds)
+    monkeypatch.setattr(delivery, "refresh_at", lambda *_args: float("inf"))
+    caplog.set_level(logging.DEBUG, logger="shazzzbot")
+    caplog.clear()
+
+    async def run():
+        if gate == "media_lock":
+            await bot._media_lock.acquire()
+        try:
+            assert await bd.send(bot, channel(), message, False) is None
+            assert await bd.send(bot, channel(), message, False) is None
+        finally:
+            if bot._media_lock.locked():
+                bot._media_lock.release()
+    asyncio.run(run())
+    assert message.gate == gate
+    logs = [record for record in caplog.records if record.message.startswith("image upload deferred:")]
+    assert len(logs) == 1 and f"gate={gate}" in logs[0].message
+    assert blocker.call_count == 2
+    message.msg.edit.assert_not_awaited()
+
+
+def test_new_post_budget_gate_does_not_toggle_with_its_upload_gate(tmp_path, monkeypatch, caplog):
+    bot = make_bot(tmp_path)
+    monkeypatch.setattr(delivery, "keys", lambda *_args: ("system",))
+    monkeypatch.setattr(delivery, "blocker", lambda *_args: "retry")
+    monkeypatch.setattr(delivery, "prepare", lambda _bot, _message, embeds, _upload: embeds)
+    monkeypatch.setattr(delivery, "refresh_at", lambda *_args: float("inf"))
+    caplog.set_level(logging.DEBUG, logger="shazzzbot")
+    caplog.clear()
+    asyncio.run(bd.send(bot, channel(), bot.main, False))
+    asyncio.run(bd.send(bot, channel(), bot.main, False))
+    assert bot.main.gate == "budget"
+    assert sum(record.message.startswith("image upload deferred:") for record in caplog.records) == 1
+
+
+def test_uncertain_image_edit_without_selected_images_has_no_upload_gate_log(tmp_path, monkeypatch, caplog):
+    bot = make_bot(tmp_path)
+    bot.main.msg = SimpleNamespace(edit=AsyncMock())
+    bot.main.image_uncertain = True
+    monkeypatch.setattr(delivery, "keys", lambda *_args: ())
+    monkeypatch.setattr(delivery, "blocker", lambda *_args: "nothing")
+    caplog.set_level(logging.DEBUG, logger="shazzzbot")
+    assert asyncio.run(bd.send(bot, channel(), bot.main, False)) is None
+    assert bot.main.gate is None
+    assert "image upload deferred:" not in caplog.text
+    bot.main.msg.edit.assert_not_awaited()
 
 
 def sections(sizes):
@@ -288,3 +349,29 @@ def test_packing_reserves_pending_images_and_preserved_attachment_content(tmp_pa
     asyncio.run(bot.refresh())
     assert ch.send.await_count == 2
     assert all(sum(map(len, call.kwargs["embeds"])) <= 6000 for call in ch.send.await_args_list)
+
+
+def test_message_send_failure_logs_only_the_exception_class(tmp_path, monkeypatch, caplog):
+    bot, ch, _posts = setup(tmp_path, monkeypatch, [100])
+    ch.send.side_effect = RuntimeError("private detail")
+    asyncio.run(bot.refresh())
+    assert "failed (message 0): RuntimeError" in caplog.text
+    assert "private detail" not in caplog.text and "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["text", "embed"])
+def test_healthy_glyph_is_local_to_each_bot_render(tmp_path, mode):
+    from shazzzbot.glyphs import GREEN
+
+    plain_bot, green_bot = make_bot(tmp_path / "plain"), make_bot(tmp_path / "green", green_ok=True)
+    rows = [(panel.FINE, ("Name", "Value")), (panel.FINE, ("Healthy", "ok")), (panel.WARNING, ("Hot", "90%"))]
+    section = panel.Section("tasks", "Tasks", [panel.Part(rows, heads=True)])
+
+    def shown(bot):
+        bot.main.mode = mode
+        return str(bd.render(bot, bot.main, [section], False, 6000, 0)[0].to_dict())
+
+    for _ in range(2):
+        assert GREEN in shown(green_bot) and panel.WARN in shown(green_bot)
+        assert GREEN not in shown(plain_bot) and panel.WARN in shown(plain_bot)
+    assert panel.slot(panel.FINE) == panel.OK

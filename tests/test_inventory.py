@@ -6,7 +6,7 @@ import pytest
 
 from shazzzbot import view
 from shazzzbot.docker import Engine
-from tests.test_bot import WEB, make_bot
+from tests.botkit import WEB, make_bot
 
 
 @pytest.mark.parametrize("error", [TimeoutError(), aiohttp.ClientError("proxy unavailable")])

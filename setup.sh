@@ -5,15 +5,16 @@ set +x
 umask 077
 
 APP_DIR="${SHAZZZBOT_APP_DIR:-}"
-HELPER_DIR="${SHAZZZBOT_HELPER_DIR:-/mnt/user/appdata/shazzzbot-helper}"
-HOOK_DIR="${SHAZZZBOT_HELPER_HOOK_DIR:-/boot/config/plugins/user.scripts/scripts/shazzzbot-helper}"
+DEFAULT_HELPER_DIR=/mnt/user/appdata/shazzzbot-helper
+DEFAULT_HOOK_DIR=/boot/config/plugins/user.scripts/scripts/shazzzbot-helper
+HELPER_DIR="${SHAZZZBOT_HELPER_DIR:-$DEFAULT_HELPER_DIR}"
+HOOK_DIR="${SHAZZZBOT_HELPER_HOOK_DIR:-$DEFAULT_HOOK_DIR}"
 WORK_ROOT=/tmp/shazzzbot-helper
 BACKUP_ROOT="${SHAZZZBOT_BACKUP_DIR:-}"
 LOCK_FILE="${SHAZZZBOT_LOCK_FILE:-$WORK_ROOT/installer.lock}"
 UNRAID_MARKER="${SHAZZZBOT_UNRAID_MARKER:-/etc/unraid-version}"
 DOCKER_SOCK="${SHAZZZBOT_DOCKER_SOCK:-/var/run/docker.sock}"
 REPO_URL="${SHAZZZBOT_REPO_URL:-https://github.com/mrchrisneal/shazzzbot.git}"
-RELEASE_API="${SHAZZZBOT_RELEASE_API:-https://api.github.com/repos/mrchrisneal/shazzzbot/releases/latest}"
 SOURCE_URL="${SHAZZZBOT_SOURCE_URL:-https://github.com/mrchrisneal/shazzzbot/releases/download}"
 IMAGE="${SHAZZZBOT_IMAGE:-ghcr.io/mrchrisneal/shazzzbot}"
 GITHUB_PROBE="${SHAZZZBOT_GITHUB_PROBE:-https://github.com}"
@@ -29,11 +30,19 @@ MODE=setup
 ROLE=""
 METHOD=""
 VERSION_TAG=""
+OWN_TAG=""
+SOURCE_SHA256=""
+RELEASE_STAGED=0
 HELPER=ask
 HELPER_ONLY=0
+VERIFY=0
 HELPER_BUNDLE=""
 ACCEPT_FLASH=0
 INSTALL_ID=""
+LEDGER=""
+UNINSTALL=0
+RECOVER=0
+REMOVE_DATA=0
 PINNED_IMAGE=""
 HELPER_RUNTIME=""
 RELEASE_MANIFEST=""
@@ -62,10 +71,10 @@ ST_ROLE=""
 ST_REF=""
 CODE_CHANGED=0
 FILES_CHANGED=0
-PROXY_CHANGED=0
 CREATED_CFG=0
 IMAGE_READY=0
-PREV_READY=0
+API_PREFLIGHT_ONLY=0
+unset API_PAIR
 SERVICE_CHANGED=0
 CONFIG_DRIFT=0
 HELPER_DONE=0
@@ -103,16 +112,10 @@ command timeout --foreground --signal=TERM --kill-after=5 30 python3 -I -B - "$S
 import os, stat, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-for path in [root / "tools/__init__.py", root / "tools/setup_prereqs.sh", root / "tools/setup_runtime.sh",
-             root / "tools/setup_install_helper.sh", *sorted((root / "tools").glob("setup_*.py")),
-             root / "tools/setup_layout.sh",
-             root / "tools/setup_source.sh",
-             root / "tools/setup_helper_only.sh",
-             root / "tools/setup_session.sh",
-             root / "tools/setup_detect.sh",
-             root / "tools/setup_configure.sh",
-             root / "tools/setup_deploy.sh",
-             root / "shazzzbot-helper-unraid.py", root / "shazzzbot/__init__.py", root / "shazzzbot/schema.py",
+modules = "prereqs runtime install_helper layout api source helper_only session detect configure data deploy journal helper_recovery legacy_app compose_recovery uninstall"
+for path in [root / "tools/__init__.py", *(root / f"tools/setup_{name}.sh" for name in modules.split()),
+             *sorted(set((root / "tools").glob("setup_*.py")) | {root / "tools/setup_docker_guard.py"}), root / "tools/manifest.py", root / "release-signers",
+             root / "shazzzbot-helper-unraid.py", root / "shazzzbot/__init__.py", root / "shazzzbot/schema.py", root / "shazzzbot/migrate.py", root / "VERSION",
              *sorted((root / "shazzzbot/helper").rglob("*.py"))]:
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -141,6 +144,8 @@ exec 8<&-
 . "$SETUP_HOME/tools/setup_runtime.sh"
 # shellcheck source=tools/setup_install_helper.sh
 . "$SETUP_HOME/tools/setup_install_helper.sh"
+# shellcheck source=tools/setup_api.sh
+. "$SETUP_HOME/tools/setup_api.sh"
 # shellcheck source=tools/setup_layout.sh
 . "$SETUP_HOME/tools/setup_layout.sh"
 # shellcheck source=tools/setup_source.sh
@@ -153,8 +158,14 @@ exec 8<&-
 . "$SETUP_HOME/tools/setup_detect.sh"
 # shellcheck source=tools/setup_configure.sh
 . "$SETUP_HOME/tools/setup_configure.sh"
+# shellcheck source=tools/setup_data.sh
+. "$SETUP_HOME/tools/setup_data.sh"
 # shellcheck source=tools/setup_deploy.sh
 . "$SETUP_HOME/tools/setup_deploy.sh"
+. "$SETUP_HOME/tools/setup_journal.sh"
+. "$SETUP_HOME/tools/setup_compose_recovery.sh"
+# shellcheck source=tools/setup_uninstall.sh
+. "$SETUP_HOME/tools/setup_uninstall.sh"
 }
 
 usage() {
@@ -178,7 +189,12 @@ Install methods:
 Options:
   --role bot|relay      Node type (asked when missing).
   --method NAME         Install method (asked when missing).
-  --version vX.Y.Z      Release for the image methods (default: the latest).
+  --version vX.Y.Z      Release for the image methods and the downloaded helper
+                        (default: the release of this setup.sh; for a helper
+                        downloaded by compose-build, the checkout VERSION).
+  --source-sha256 HEX   SHA-256 of the verified source archive; the install
+                        command passes it so setup checks it is that release.
+                        compose-build does not check it.
   --upgrade             Pull, back up, rebuild or pull, restart, and report.
                         Preserves user settings. Updates an installed helper.
   --action NAME         keep, upgrade, migrate, repair, or reinstall.
@@ -203,11 +219,21 @@ Options:
   --timezone NAME       Time zone, for example America/Los_Angeles.
   --relay-allow NAMES   Names a relay may check, separated by spaces.
   --set-icon            Set the shazzzbot icon on the Discord app and bot without asking.
+  --uninstall           Remove this install: containers, networks, build tags, setup files, and
+                        the helper with its hook and startup entry. Data stays. With --helper-only,
+                        remove only the helper. With --dry-run, print the plan only.
+  --remove-data         With --uninstall, also delete the data after you type the install path.
+                        Cannot be used with --yes or --unattended.
+  --recover             Finish an interrupted setup from its verified backup, then stop.
+                        Asks before it starts a restored service. With --helper-only,
+                        recover only the helper. Never installs or upgrades.
+  --verify              Check the installed files against the signed manifest of the
+                        installed release. Changes nothing. Exit 0 pass, 1 fail, 2 incomplete or cannot check.
   -h, --help            Show this help.
 
 Secrets come only from the environment or a prompt: SHAZZZBOT_DISCORD_TOKEN,
-SHAZZZBOT_RELAY_URL, SHAZZZBOT_RELAY_KEY, SHAZZZBOT_RELAY_FINGERPRINT,
-SHAZZZBOT_RELAY_KEYS. SHAZZZBOT_UPS sets a NUT UPS. Paths and endpoints can be
+SHAZZZBOT_RELAY, SHAZZZBOT_RELAY_KEYS.
+SHAZZZBOT_UPS sets a NUT UPS. Paths and endpoints can be
 changed with SHAZZZBOT_APP_DIR, SHAZZZBOT_HELPER_DIR, SHAZZZBOT_BACKUP_DIR,
 SHAZZZBOT_LOCK_FILE, SHAZZZBOT_UNRAID_MARKER, SHAZZZBOT_DOCKER_SOCK,
 SHAZZZBOT_IMAGE, SHAZZZBOT_REPO_URL, SHAZZZBOT_MIN_FREE_MB,
@@ -263,12 +289,20 @@ confirm() {
 }
 
 parse_args() {
-  local v
+  local v other=""
   while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --uninstall|--remove-data|--helper-only|--role|--dir|-n|--dry-run|-y|--yes|--unattended|-h|--help|--recover) ;;
+      *) other="${other:-$1}" ;;
+    esac
     case "$1" in
       --upgrade) MODE=upgrade ;;
       --helper) HELPER=yes ;;
       --helper-only) HELPER_ONLY=1 ;;
+      --verify) VERIFY=1 ;;
+      --recover) RECOVER=1 ;;
+      --uninstall) UNINSTALL=1 ;;
+      --remove-data) REMOVE_DATA=1 ;;
       --accept-flash-share) ACCEPT_FLASH=1 ;;
       --no-helper) HELPER=no ;;
       --set-icon) export SHAZZZBOT_SET_ICON=1 ;;
@@ -276,7 +310,7 @@ parse_args() {
       -n|--dry-run) DRY_RUN=1 ;;
       -h|--help) usage; exit 0 ;;
       --role|--method|--version|--dir|--branch|--keep|--app-id|--guild-id|--status-channel|--audit-channel|\
---commands-channel|--timezone|--relay-allow|--ship-pack|--ship-revision|--config-source|--action|--helper-bundle)
+--commands-channel|--timezone|--relay-allow|--ship-pack|--ship-revision|--config-source|--action|--helper-bundle|--source-sha256)
         [ "$#" -ge 2 ] || usage_error "$1 needs a value"
         v="$2"
         case "$1" in
@@ -298,6 +332,7 @@ parse_args() {
           --config-source) CONFIG_SOURCE="$v" ;;
           --action) ACTION="$v" ;;
           --helper-bundle) HELPER_BUNDLE="$v" ;;
+          --source-sha256) SOURCE_SHA256="$v"; [ -n "$v" ] || usage_error "--source-sha256 needs a value" ;;
         esac
         shift ;;
       *) usage_error "unknown option: $1" ;;
@@ -323,6 +358,11 @@ parse_args() {
   fi
   [ "$ACTION" != upgrade ] || MODE=upgrade
   [[ -z "$VERSION_TAG" || "$VERSION_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage_error "--version must be vX.Y.Z"
+  [[ -z "$SOURCE_SHA256" || "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || usage_error "--source-sha256 must be 64 lowercase hex digits"
+  [ -z "$SOURCE_SHA256" ] || [ "$VERIFY" = 0 ] || usage_error "--source-sha256 is only for installs, not --verify"
+  [ -z "$SOURCE_SHA256" ] || [ -z "$HELPER_BUNDLE" ] || usage_error "--source-sha256 cannot be used with --helper-bundle"
+  [[ -z "$HELPER_BUNDLE" || -z "$METHOD" || "$METHOD" = compose-build ]] \
+    || usage_error "--helper-bundle works only with --helper-only or --method compose-build"
   [[ -z "$APP_DIR" || "$APP_DIR" = /* ]] || usage_error "--dir must be an absolute path"
   [[ "$HELPER_DIR" = /* ]] || usage_error "SHAZZZBOT_HELPER_DIR must be an absolute path"
   if [ -n "$SHIP_PACK$SHIP_REVISION" ]; then
@@ -340,6 +380,14 @@ parse_args() {
       || usage_error "--helper-only conflicts with bot deployment actions"
   fi
   [[ -z "$HELPER_BUNDLE" || "$HELPER_BUNDLE" = /* ]] || usage_error "--helper-bundle needs an absolute directory"
+  [ "$REMOVE_DATA" = 0 ] || [ "$UNINSTALL" = 1 ] || usage_error "--remove-data needs --uninstall"
+  [ "$REMOVE_DATA" = 0 ] || [ "$UNATTENDED" = 0 ] || usage_error "--remove-data needs a typed confirmation, not --yes"
+  if [ "$RECOVER" = 1 ] && { [ -n "$other" ] || [ "$MODE" != setup ] || [ "$UNINSTALL" = 1 ] || [ "$DRY_RUN" = 1 ]; }; then
+    usage_error "--recover takes only --helper-only, --role, --dir, and --yes${other:+, not $other}"
+  fi
+  if [ "$UNINSTALL" = 1 ] && { [ -n "$other" ] || [ "$MODE" != setup ]; }; then
+    usage_error "--uninstall takes only --helper-only, --role, --dir, --dry-run, --remove-data, and --yes${other:+, not $other}"
+  fi
 }
 
 main() {
@@ -348,6 +396,9 @@ main() {
   BACKUP_REQUEST="$BACKUP_ROOT"
   case "$SETUP_HOME/" in /boot/*) die "copy the installer to a root-only directory outside /boot before running it" ;; esac
   load_tools
+  if [ "$VERIFY" = 1 ]; then verify_install; fi
+  OWN_TAG="v$(bounded python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from shazzzbot.helper.constants import read_version; print(read_version())' "$SETUP_HOME")" \
+    || die "this setup.sh has no valid VERSION file; download the release again"
   trap on_exit EXIT
   trap 'warn "command failed during installation (exit $?)"' ERR
   trap 'exit 130' INT
@@ -355,8 +406,11 @@ main() {
   dry && say "dry run: nothing will change"
   sanitize_environment
   unset SHAZZZBOT_HELPER_HOME SHAZZZBOT_HELPER_INODE SHAZZZBOT_HELPER_APP SHAZZZBOT_BOT_INSTALL_ID
+  if [ "$UNINSTALL" = 1 ]; then uninstall; return; fi
   if [ "$HELPER_ONLY" = 1 ]; then helper_only; return; fi
+  if [ "$RECOVER" = 1 ]; then recover_only; return; fi
   [ -z "$HELPER_BUNDLE" ] || helper_local_bundle
+  resume_interrupted
   detect_installs
   if [ "$MODE" = upgrade ]; then
     find_install
@@ -407,15 +461,8 @@ main() {
   guard_switch
   check_pending
   audit_configuration || die "config changed during setup; fix the reported errors and rerun"
-  if [ "$ACTION" = migrate ]; then
-    trust_install
-    trust_identity
-    assert_resources
-    capture_images
-    migrate_configuration
-    return 0
-  fi
-  select_method
+  if [ "$ACTION" = migrate ]; then run_migration; return 0; fi
+  select_method && check_unrecorded_containers
   select_helper
   if [ "$HELPER" = yes ]; then
     if [ "$HELPER_PREFLIGHT_DONE" = 0 ]; then helper_preflight; fi
@@ -423,6 +470,15 @@ main() {
     HELPER_RUNTIME="$HELPER_DIR/helper.pyz"
   fi
   export SHAZZZBOT_HELPER_HOOK_DIR="$HOOK_DIR"
+  [ -z "$HELPER_BUNDLE" ] || [ "$METHOD" = compose-build ] \
+    || die "--helper-bundle works only with --helper-only or --method compose-build"
+  if [ -n "$SOURCE_SHA256" ] && [ "$METHOD" = compose-build ]; then
+    say "compose-build builds from git; the source SHA-256 of this setup.sh is not checked"
+  fi
+  [ "$METHOD" = compose-build ] || stage_release
+  if [ "$HELPER" = yes ] && ! dry && { [ "$METHOD" != compose-build ] || [ -n "$HELPER_BUNDLE" ]; }; then
+    prepare_helper_bundle
+  fi
   guard_switch
   check_pending
   layout_activate
@@ -432,19 +488,10 @@ main() {
   capture_images
   [ "$ACTION" != reinstall ] || CONFIG_DRIFT=1
   prepare_source
-  ship_configs
-  if [ "$ROLE" = bot ] && [ "$HELPER" = yes ] && [ ! -f "$APP_DIR/.env" ]; then
-    install_helper
-  fi
-  create_configs
-  validate_configs
-  install_files
-  install_helper
-  helper_wire_env
+  prepare_app_deployment
   deploy
   report
-  if ! dry; then rm -f -- "$BACKUP_ROOT/pending"; fi
-  COMMITTED=1
+  finish_run
   say "done"
 }
 

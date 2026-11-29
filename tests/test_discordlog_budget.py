@@ -200,7 +200,7 @@ def test_missing_state_and_restart_bounds(clock):
     assert restored.scope == "unknown" and restored.target <= d.GLOBAL_USABLE
 
 
-@pytest.mark.parametrize("value", [[], {}, {"format": True}, {"format": 0}, {"format": 2}])
+@pytest.mark.parametrize("value", [[], {}, {"format": True}, {"format": 0}, {"format": 3}])
 def test_unsupported_rate_budget_refuses_without_resetting_live_evidence(clock, value):
     from shazzzbot.helper.formats import FormatError
 
@@ -568,3 +568,52 @@ def test_tiny_bucket_reservation_reaches_the_wire_at_its_planned_time(clock, mon
                 await http.request(discord.http.Route("PATCH", "/channels/20/messages/42"))
             assert sent == [planned] and len(budget.global_sends) == 1
     asyncio.run(go())
+
+
+def test_history_format_two_and_bad_history_keep_valid_cooldowns(clock, caplog):
+    budget = d.Budget()
+    observe(budget, 429, True, **{"Retry-After": "10"})
+    raw = copy.deepcopy(budget.dump())
+    assert raw["format"] == 2 and len(raw["events"]) == 1
+    raw["events"][0]["route"] = "https://private.invalid/token"
+    restored = d.Budget()
+    restored.restore(raw)
+    assert restored.evidence and restored.events.unavailable and not restored.events.items
+    assert "history unavailable" in caplog.text and "private" not in caplog.text
+    assert restored.dump()["events_unavailable"] is True
+    del raw["events"]
+    restored.restore(raw)
+    assert restored.dump() is None
+
+
+def test_late_body_refinement_updates_one_event_without_creating_another(clock):
+    from shazzzbot import rateevents
+    budget = d.Budget()
+    budget.take(ROUTE, clock[0], True)
+    with rateevents.scope(budget.events, "panel-edit", "o1"), \
+            rateevents.request(budget.events, "PATCH", "/channels/20/messages/42"):
+        observe(budget, 429, True, **{"Retry-After": "1"})
+        first = budget.events.items[-1]
+        budget.defer(ROUTE, 37, True)
+        assert len(budget.events.items) == 1 and first.body == 37 and first.header == 1
+        assert first.after is not None
+    original = first.body
+    budget.defer(ROUTE, 44, True)
+    assert first.body == original and len(budget.events.items) == 1
+
+
+def test_event_interval_includes_generic_and_scoped_evidence_without_probing(clock):
+    from shazzzbot import rateevents
+    budget = d.Budget()
+    budget._state(ROUTE, True).target = 1 / 100
+    budget.take(ROUTE, clock[0], True)
+    with rateevents.scope(budget.events, "panel-edit", "o1"):
+        observe(budget, 429, True, **{"Retry-After": "10"})
+    event = budget.events.items[-1]
+    assert event.before == event.after == 100
+    before = budget.dump()
+    assert budget.interval(ROUTE, True) == 100
+    assert budget.observed_spacing(75) == 100
+    assert budget.dump() == before
+    clone = budget.clone()
+    assert clone.events.dump() == budget.events.dump() and clone.events is not budget.events

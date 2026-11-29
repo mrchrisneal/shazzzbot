@@ -1,0 +1,1 @@
+{"app": "/capture/install/relay-compose-image/app", "files": {".env": "# Relay settings. Never commit this file.\nRELAY_ALLOW=relay.example.test\n"}, "format": 1, "method": "compose-image", "role": "relay"}

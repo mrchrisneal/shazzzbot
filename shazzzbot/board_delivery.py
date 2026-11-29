@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import discord
 
-from . import delivery, discordauth, forges, panel, postcheck, view
+from . import delivery, discordauth, discordlog, forges, panel, panelwork, postcheck, rateevents, view
 from .boards import EMBED_COUNT, Board, Message, child, pack
 
 if TYPE_CHECKING:
@@ -75,7 +75,8 @@ def render(bot: Bot, board: Board, sections: list[panel.Section], private: bool,
         embed.timestamp = meta.timestamp
         return embed
 
-    embeds = {section.key: draw(section) for section in sections}
+    with panel.healthy_glyph(bot.cfg.green_ok):
+        embeds = {section.key: draw(section) for section in sections}
     left_out: list[str] = []
     if private:
         while embeds and (sum(map(len, embeds.values())) > limit - note_room
@@ -153,19 +154,20 @@ async def cleanup(bot: Bot, channel: discord.TextChannel, board: Board) -> None:
     if not board.surplus:
         board.swept = True
         return
-    pending = []
-    for message in board.surplus:
-        if message.message_id is None:
-            continue
-        try:
-            msg = message.msg or await channel.fetch_message(message.message_id)
-            if bot.user and msg.author.id == bot.user.id:
-                await msg.delete()
-        except discord.NotFound:
-            pass
-        except (discord.HTTPException, discordauth.Blocked) as error:
-            log.warning("could not remove surplus panel message in %s: %s", board.channel_id, error)
-            pending.append(message)
+    with rateevents.scope(bot.rate_budget.events, "cleanup", bot.rate_channel(board.channel_id)):
+        pending = []
+        for message in board.surplus:
+            if message.message_id is None:
+                continue
+            try:
+                msg = message.msg or await channel.fetch_message(message.message_id)
+                if bot.user and msg.author.id == bot.user.id:
+                    await msg.delete()
+            except discord.NotFound:
+                pass
+            except (discord.HTTPException, discordauth.Blocked) as error:
+                log.warning("could not remove surplus panel message in %s: %s", board.channel_id, error)
+                pending.append(message)
     board.surplus = pending
     board.swept = not pending
     bot._save_state()
@@ -191,9 +193,16 @@ async def send(bot: Bot, channel: discord.TextChannel, message: Message, force: 
     if message.image_keys is None and message.images and {key + ".png" for key in selected} <= message.images.keys():
         message.image_keys, message.image_wanted = selected, False
         message.image_slot = bot._slot(message.image_every)
-    upload = delivery.due(bot, message, force) and (
-        not selected or not bot._media_lock.locked() and delivery.next_upload(bot) is message)
+    gate = delivery.blocker(bot, message, force)
+    if gate is None and selected:
+        if bot._media_lock.locked():
+            gate = "media_lock"
+        elif delivery.next_upload(bot) is not message:
+            gate = "queue"
+    upload = gate is None
     if message.msg is not None and (selected or message.image_uncertain) and not upload:
+        if selected and gate is not None:
+            delivery.deferred(bot, message, gate)
         return None
     now = time.time()
     preview = [delivery.stamp(bot, message, embed.copy(), now) if isinstance(embed, discord.Embed) else embed
@@ -202,21 +211,37 @@ async def send(bot: Bot, channel: discord.TextChannel, message: Message, force: 
     if not upload and message.msg is not None and not changed(message.embeds, preview):
         return False
     media = upload and bool(selected)
-    if delivery.refresh_at(bot, message, time.time(), media) > time.time():
+    eligible = delivery.refresh_at(bot, message, time.time(), media)
+    if eligible > time.time():
+        if selected:
+            delivery.deferred(bot, message, "budget", eligible)
         return None
+    if selected and gate is not None:
+        delivery.deferred(bot, message, gate)
+
+    async def admitted_send() -> bool | None:
+        async with bot.rate_budget.permit(delivery.route(message), media):
+            result = await _send(bot, channel, message, upload)
+            if result is None and (ticket := discordlog.PERMIT.get()) is not None:
+                bot.rate_budget.release(ticket)
+            return result
+
     if media:
-        async with bot._media_lock, bot.rate_budget.permit(delivery.route(message), True):
-            return await _send(bot, channel, message, upload)
-    async with bot.rate_budget.permit(delivery.route(message), media):
-        return await _send(bot, channel, message, upload)
+        async with bot._media_lock:
+            return await admitted_send()
+    return await admitted_send()
 
 
-async def _send(bot: Bot, channel: discord.TextChannel, message: Message, upload: bool) -> bool:
+async def _send(bot: Bot, channel: discord.TextChannel, message: Message, upload: bool) -> bool | None:
+    if not panelwork.render_current(bot, message.snapshot):
+        return None
     keys = delivery.keys(bot, message)
     now = message.render_at = time.time()
     embeds = [delivery.stamp(bot, message, embed.copy(), now) if isinstance(embed, discord.Embed) else embed
               for embed in message.planned]
     files = await bot.image_files(message) if upload else None
+    if not panelwork.render_current(bot, message.snapshot):
+        return None
     if message.msg is not None:
         try:
             message.msg = await bot._send(message, message.msg.edit, embeds, files, keys, edit=True)
@@ -227,12 +252,14 @@ async def _send(bot: Bot, channel: discord.TextChannel, message: Message, upload
             message.post_nonce, message.post_at, message.post_marker = None, None, None
             message.images.clear()
             files = await bot.image_files(message) if delivery.due(bot, message, True) else None
+    recovered = await postcheck.recover(bot, message, channel) if message.post_nonce is not None else None
+    if recovered is None and not panelwork.render_current(bot, message.snapshot):
+        return None
     if message.post_nonce is None:
         message.post_nonce = secrets.token_hex(12)
         message.post_at = time.monotonic()
         message.post_marker = postcheck.marker(delivery.prepare(bot, message, embeds, bool(files)))
     send = partial(channel.send, nonce=message.post_nonce, enforce_nonce=True)
-    recovered = await postcheck.recover(bot, message, channel)
     try:
         message.msg = recovered or await bot._send(message, send, embeds, files, keys, edit=False)
     except discord.HTTPException as error:
@@ -299,8 +326,9 @@ async def refresh(bot: Bot, board: Board, sections: list[panel.Section], force: 
             sent = result or sent
         except discordauth.Blocked:
             return
-        except Exception:
-            log.exception("panel update in channel %s failed (message %s)", board.channel_id, message.position)
+        except Exception as e:  # noqa: BLE001 -- one failed message must not stop the board; only the class is logged. reviewed 2026-11
+            log.error("panel update in channel %s failed (message %s): %s", board.channel_id, message.position,
+                      type(e).__name__)
         if message.message_id is None:
             break
     await bot._sweep(channel, board)

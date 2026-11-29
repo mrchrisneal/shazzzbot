@@ -46,7 +46,7 @@ The version field identifies the containing artifact when a component release nu
 | six | 1.17.0 | MIT | [upstream](https://github.com/benjaminp/six) | browser wheel METADATA/LICENSE (`docs/demo/runtime.json`) |
 | stevedore | 5.9.1 | Apache-2.0 | [upstream](https://docs.openstack.org/stevedore) | `requirements-dev.txt`; wheel LICENSE/NOTICE |
 | typing-extensions | 4.16.0, 4.15.0 | PSF-2.0 | [upstream](https://github.com/python/typing_extensions) | `requirements.txt`, `requirements-dev.txt`; wheel LICENSE/NOTICE; browser wheel METADATA/LICENSE (`docs/demo/runtime.json`) |
-| tzdata | 2026.5, 2025.3 | Apache-2.0 | [upstream](https://github.com/python/tzdata) | `requirements.txt`, `requirements-dev.txt`; wheel LICENSE/NOTICE; browser wheel METADATA/LICENSE (`docs/demo/runtime.json`) |
+| tzdata | 2026.6, 2025.3 | Apache-2.0 | [upstream](https://github.com/python/tzdata) | `requirements.txt`, `requirements-dev.txt`; wheel LICENSE/NOTICE; browser wheel METADATA/LICENSE (`docs/demo/runtime.json`) |
 | yarl | 1.25.1, 1.23.0 | Apache-2.0 | [upstream](https://github.com/aio-libs/yarl) | `requirements.txt`, `requirements-dev.txt`; wheel LICENSE/NOTICE; browser wheel METADATA/LICENSE (`docs/demo/runtime.json`) |
 
 ## Editor and runtime assets
@@ -71,9 +71,9 @@ The version field identifies the containing artifact when a component release nu
 | crelt | 1.0.7 | MIT | [upstream](https://www.npmjs.com/package/crelt) | `docs/demo/vendor/codemirror.js`; `docs/demo/vendor/LICENSE.txt` |
 | style-mod | 4.1.4 | MIT | [upstream](https://www.npmjs.com/package/style-mod) | `docs/demo/vendor/codemirror.js`; `docs/demo/vendor/LICENSE.txt` |
 | w3c-keyname | 2.2.8 | MIT | [upstream](https://www.npmjs.com/package/w3c-keyname) | `docs/demo/vendor/codemirror.js`; `docs/demo/vendor/LICENSE.txt` |
-| Pyodide | 314.0.7 | MPL-2.0 | [upstream](https://pyodide.org/) | `docs/demo/runtime.json`; pinned runtime and wheel licenses |
+| Pyodide | 314.0.8 | MPL-2.0 | [upstream](https://pyodide.org/) | `docs/demo/runtime.json`; pinned runtime and wheel licenses |
 | Emscripten (browser runtime) | 5.0.3 | MIT OR NCSA | [upstream](https://emscripten.org/) | `docs/demo/runtime.json`; pinned runtime and wheel licenses |
-| IANA Time Zone Database | 2025c, bundled with tzdata 2026.5 | Public domain | [upstream](https://www.iana.org/time-zones) | `docs/demo/runtime.json`; pinned runtime and wheel licenses |
+| IANA Time Zone Database | 2026f, bundled with tzdata 2026.6; 2025c, bundled with tzdata 2025.3 | Public domain | [upstream](https://www.iana.org/time-zones) | `requirements.txt`, `docs/demo/runtime.json`; pinned runtime and wheel licenses |
 | llhttp | bundled with aiohttp 3.14.5 and 3.13.5 | MIT | [upstream](https://github.com/nodejs/llhttp) | `docs/demo/runtime.json`; pinned runtime and wheel licenses |
 | CPython | 3.14.10, 3.14.2 | PSF-2.0 and historical Python licenses | [upstream](https://www.python.org/) | `Dockerfile`; `pyodide-lock.json`; matching native/browser LICENSE texts |
 | Noto Sans | 2.015 | OFL-1.1 | [upstream](https://github.com/notofonts/latin-greek-cyrillic) | `shazzzbot/fonts/OFL.txt`; embedded TTF name records |
@@ -85,16 +85,16 @@ The version field identifies the containing artifact when a component release nu
 | --- | --- | --- | --- | --- |
 | Python Docker image | 3.14.10-slim | Bundled distribution licenses | [upstream](https://github.com/docker-library/python) | `Dockerfile`; pinned SHA-256 image digest |
 | Debian GNU/Linux base | 13 (trixie) | Individual package licenses | [upstream](https://www.debian.org/legal/licenses/) | Image `/usr/share/doc/*/copyright`; `Dockerfile` security upgrades |
-| actions/checkout | 4.4.0 | MIT | [upstream](https://github.com/actions/checkout) | `.github/workflows/`; pinned upstream LICENSE |
-| actions/setup-python | 6.3.0 | MIT | [upstream](https://github.com/actions/setup-python) | `.github/workflows/`; pinned upstream LICENSE |
-| actions/cache | 4.3.0 | MIT | [upstream](https://github.com/actions/cache) | maintainer CI (not distributed); pinned upstream LICENSE |
+| actions/checkout | 7.0.1 | MIT | [upstream](https://github.com/actions/checkout) | `.github/workflows/`; maintainer CI (not distributed); pinned upstream LICENSE |
+| actions/setup-python | 7.1.0 | MIT | [upstream](https://github.com/actions/setup-python) | `.github/workflows/`; pinned upstream LICENSE |
+| actions/cache | 6.1.0 | MIT | [upstream](https://github.com/actions/cache) | maintainer CI (not distributed); pinned upstream LICENSE |
 | Semgrep | 1.172.0 | LGPL-2.1 | [upstream](https://github.com/semgrep/semgrep) | maintainer CI (not distributed); pinned upstream LICENSE |
 | Zizmor | 1.29.0 | MIT | [upstream](https://github.com/zizmorcore/zizmor) | maintainer CI (not distributed); pinned upstream LICENSE |
-| Gitleaks | 8.28.0 | MIT | [upstream](https://github.com/gitleaks/gitleaks) | maintainer CI (not distributed); pinned upstream LICENSE |
-| Trivy | 0.73.0 | Apache-2.0 | [upstream](https://github.com/aquasecurity/trivy) | maintainer CI (not distributed); pinned upstream LICENSE |
+| Gitleaks | 8.30.1 | MIT | [upstream](https://github.com/gitleaks/gitleaks) | maintainer CI (not distributed); pinned upstream LICENSE |
+| Trivy | 0.76.2 | Apache-2.0 | [upstream](https://github.com/aquasecurity/trivy) | maintainer CI (not distributed); pinned upstream LICENSE |
 | ShellCheck | 0.11.0 | GPL-3.0 | [upstream](https://github.com/koalaman/shellcheck) | maintainer CI (not distributed); pinned upstream LICENSE |
-| OSV-Scanner | 2.4.0 | Apache-2.0 | [upstream](https://github.com/google/osv-scanner) | maintainer CI (not distributed); pinned upstream LICENSE |
-| Bearer | 2.1.0 | Elastic-2.0 | [upstream](https://github.com/Bearer/bearer) | maintainer CI (not distributed); pinned upstream LICENSE |
+| OSV-Scanner | 2.7.1 | Apache-2.0 | [upstream](https://github.com/google/osv-scanner) | maintainer CI (not distributed); pinned upstream LICENSE |
+| Bearer | 2.1.3 | Elastic-2.0 | [upstream](https://github.com/Bearer/bearer) | maintainer CI (not distributed); pinned upstream LICENSE |
 | pip-audit | 2.10.1 | Apache-2.0 | [upstream](https://github.com/pypa/pip-audit) | maintainer CI (not distributed); pinned upstream LICENSE |
 | Node.js | runner-provided (not pinned) | MIT and bundled dependency licenses | [upstream](https://nodejs.org/) | `.github/workflows/ci.yml`; upstream LICENSE |
 | esbuild | not recorded | MIT | [upstream](https://esbuild.github.io/) | `docs/demo/vendor/codemirror.js` build header; upstream LICENSE |

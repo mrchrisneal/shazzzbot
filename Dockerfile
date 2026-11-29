@@ -7,6 +7,7 @@ COPY docs/demo/runtime.json ./docs/demo/runtime.json
 RUN python -m tools.preview_assets --out /pyodide
 
 FROM python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+ARG OS_REFRESH
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app

@@ -69,7 +69,14 @@ async function body(res, file, on, stall) {
   return out;
 }
 
-// asset: {url, cache?, type?}. deps: {fetch, sleep, now, cache, on}; cache may be null.
+async function matches(bytes, sha256) {
+  if (!sha256) return true;
+  if (!globalThis.crypto || !crypto.subtle) throw new Error("cannot check the file's hash on an insecure page");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("") === sha256;
+}
+
+// asset: {url, cache?, type?, sha256?}; a sha256 is checked on downloaded and cached bytes. deps: {fetch, sleep, now, cache, on}; cache may be null.
 export async function load(asset, deps) {
   const file = label(asset.url);
   const { on } = deps;
@@ -78,10 +85,11 @@ export async function load(asset, deps) {
     const held = await deps.cache.match(url);
     if (held) {
       const bytes = new Uint8Array(await held.arrayBuffer());
-      if (bytes.length) {
+      if (bytes.length && await matches(bytes, asset.sha256)) {
         on({ file, status: "done", pct: 100 });
         return bytes;
       }
+      await deps.cache.delete(url);
     }
   }
   const first = deps.now();
@@ -98,6 +106,7 @@ export async function load(asset, deps) {
       const res = await deps.fetch(url, { cache: "no-store", redirect: "manual", credentials: "same-origin",
         signal: abort.signal });
       const bytes = await body(res, file, on, stall);
+      if (!(await matches(bytes, asset.sha256))) throw new Error("does not match its pinned hash");
       if (asset.cache && deps.cache) {
         await deps.cache.put(url, new Response(bytes, {
           headers: { "Content-Type": asset.type || "application/octet-stream" } }));

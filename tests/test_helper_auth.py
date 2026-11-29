@@ -117,7 +117,7 @@ def test_hello_notice_requires_a_matching_version_bound_config_pin(helper, capsy
     assert ("run: bash " in output.err) is command
     assert ("--update " + incoming in output.err) is command
     assert ("pin update_version and update_sha256" in output.err) is not command
-    assert "update available" in output.out and "update available" in output.err
+    assert "update available" not in output.out and "update available" in output.err
 
 
 def test_hello_tag_prefix_alone_cannot_bind_an_empty_config_version(helper, capsys):
@@ -300,3 +300,18 @@ def test_repeated_protocol_mismatch_logs_once_until_a_valid_signed_request(helpe
     asyncio.run(helper.client(SimpleNamespace(readline=AsyncMock(return_value=raw)), writer()))
     assert capsys.readouterr().out.count("protocol mismatch expected=") == 1
     assert not helper.clients and not helper.actions and not helper.busy
+
+
+def test_readiness_only_root_cannot_dispatch_a_signed_non_readiness_action(helper):
+    helper.cfg["peer_uids"] = [10001]
+    helper.cfg["_generation"] = {}
+    helper.dispatch = AsyncMock()
+    output = writer(uid=0)
+    reader = SimpleNamespace(readline=AsyncMock(return_value=signed(helper, action="hello")))
+    asyncio.run(helper.client(reader, output))
+    reader.readline.assert_awaited_once()
+    helper.dispatch.assert_not_awaited()
+    assert json.loads(output.write.call_args.args[0]) == {"error": "refused"}
+    output.close.assert_called_once()
+    output.wait_closed.assert_awaited_once()
+    assert not helper.clients

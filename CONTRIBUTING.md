@@ -1,11 +1,10 @@
-# Contributing to shazzzbot
+# Contributing to Shazzzbot
 
 Development happens in a private repository. This repository receives one commit per release. It may not be monitored regularly, and pull requests are disabled until Shazzzbot is confirmed stable.
 
-Shazzzbot supports Unraid only. Support for other systems, platforms, and integrations depends on feedback. For the planned work, see [Roadmap](README.md#roadmap).
+The bot runs on Unraid. A relay can also run on Linux with Docker. For planned work, see the [roadmap](README.md#roadmap).
 
-These are the coding and project rules for shazzzbot. Contributors and the maintainer audit code against them.
-A rule is a hard rule unless it says "should". A "should" rule is the default, and a change that breaks it says why.
+The maintainer and contributors review changes against these rules.
 
 > [!IMPORTANT]
 > The house rules come first. If a house rule and any other rule here, or an outside style guide such as
@@ -13,8 +12,9 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 
 ## House rules
 
-- Priority order: security and reliability first, then performance, then everything else.
-- Host mounts are read-only. The bot writes to the host only through the Docker socket proxy (list and restart).
+- Security and reliability come first. Performance is next.
+- Host data mounts are read-only. The bot can change the host through the Docker socket proxy and the
+  optional host helper. The proxy allows start, stop, and restart. The helper accepts a fixed list of actions.
 - The bot never reboots or shuts down the server, and never stops or starts the array.
 - Every privileged command must go through `shazzzbot/perms.py`: deny by default, a confirm button when the
   command is destructive, an audit post, and fail closed.
@@ -26,10 +26,10 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
   exception is the `reviewed YEAR-MONTH` tag on a suppression.
 - Docstrings are one line, and only where they help. Args and Returns blocks are not required.
 - A file over 1000 lines gets split by responsibility.
-- Never silence a finding for convenience. A last-resort suppression carries the rule id, a reason, and
+- Suppress a check result only when nothing else works. Give the rule ID, a reason, and
   `reviewed YEAR-MONTH`, for example `# nosec B603 -- fixed argv, no shell. reviewed 2026-11`.
 - Secrets, hostnames, and Discord ids live only in gitignored files (`.env`, `config.toml`).
-- Tests keep 100% line and branch coverage. mypy, ruff, and bandit report no findings.
+- Test every change. The release check needs 100% line and branch coverage. Fix every mypy, Ruff, and Bandit error.
 
 ## Discord
 
@@ -52,10 +52,11 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 - Declare slash-command options with `@discord.option`.
 - Pass `allowed_mentions` on every message that holds user-controlled text.
 - Return at most 25 autocomplete choices.
-- Run the same version on every instance of one Discord app. Each instance syncs the command set on connect,
-  so two versions overwrite each other.
+- Each value of `guild_id` gets its own Discord application. The bot leaves all other guilds.
+- Instances that share an application in one guild must all run the same version.
+  Each instance syncs the command set when it connects.
 - Close owned resources, such as the aiohttp session and background tasks, in an overridden `close()`.
-  Compose waits 10 seconds after SIGTERM before it kills the container.
+  Free them before the container stops.
 
 ## Python and style
 
@@ -65,20 +66,20 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 - `requirements.txt` and `requirements-dev.txt` are locks with hashes for every package, transitive ones too.
   Do not edit them by hand. Regenerate them with `uv pip compile`, using the command in each file's header.
 - Lines are at most 120 characters. ruff enforces it (E501), and `.editorconfig` sets the editor defaults.
-- Follow PEP 8 names: lowercase modules, CapWords classes, UPPER_CASE constants, and a leading `_` for private
-  names. Compare to `None` with `is`.
+- Use PEP 8 names for modules, classes, and constants. Start private names with `_`. Compare to `None` with `is`.
 - Type every public function. mypy checks `shazzzbot/` with `check_untyped_defs`.
 - Scope `ignore_missing_imports` to the module that needs it, and do not set it globally.
-- Use one logger per module. Configure handlers only in `main()`.
-- Pass log arguments in %-style (`log.info("x=%s", x)`), never as f-strings. Call `log.exception` only
-  inside `except`.
-- Log to stdout. Docker collects the output.
+- General runtime messages go to the shared `shazzzbot` logger. Collector messages go to the logger that
+  `collectors.LOGGERS` names, so that the level override of the collector applies. Configure handlers in `main()`.
+- Pass log arguments in %-style (`log.info("x=%s", x)`). Call `log.exception` only inside `except`.
+- Write to the standard container log streams, where Docker collects the output.
 - The default level is INFO. At DEBUG, the log alone must be enough to find a fault on a machine you cannot
   access: log the inputs read, the decisions made, each external call with its result and time, and the time
   of each cycle. Never log a secret.
-- Validate the config when it loads. Fail fast, name the bad setting, and accept only known keys and values.
-- Catch specific exceptions. Catch `Exception` only at an isolation point, such as a loop that must keep
-  running, and always log it.
+- Validate the config when it loads. Reject unknown keys and invalid values, and name the key that is wrong.
+- Catch specific exceptions. A loop that must keep running can catch `Exception` and log a safe error summary.
+  A request boundary can catch `Exception` to record the outcome or update accounting. It must then re-raise
+  the original exception for the caller to handle.
 - Keep mutable state on an instance. Do not change module-level state from another module.
 - Keep functions near 40 lines. Past that, check whether a split makes the code clearer.
 - Keep config keys stable. Deprecate a key before you remove it.
@@ -97,17 +98,15 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 
 ## Docker
 
-- The bot runs as a non-root user with a fixed UID, 10001. The proxy and the tasks exporter run as root only
-  to read the Docker socket and root-only cron files, with every capability dropped.
+- The bot and relay image runs as UID 10001. The Docker proxy runs as UID and GID 99, and setup gives it
+  the group of the Docker socket. On Unraid, the optional host helper runs as root.
 - Each service sets `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, and `read_only: true`,
   with a `tmpfs` where the service must write.
 - Each service sets `mem_limit` and `pids_limit`, so one container cannot starve the host.
 - Each service sets json-file log rotation (`max-size`). The Docker default has no limit.
-- Never expose the Docker socket. Only the allowlisting proxy in `docker-proxy/haproxy.cfg` mounts it, and
-  that proxy publishes no port.
+- Never expose the Docker socket. The proxy is the only service that mounts it, and the proxy publishes no port.
 - Pin base images to an exact version and digest. `test.sh` reads its image from the Dockerfile, so both match.
-- Merge the weekly Dependabot digest updates, which carry the base-image security fixes. Rebuild with
-  `--no-cache` so the Dockerfile's `apt-get upgrade` also picks up new Debian fixes.
+- Keep the final image's `apt-get upgrade` step. Setup and the private CI image scan set `OS_REFRESH` to the UTC date.
 - Keep a `HEALTHCHECK` that proves the main loop runs (`python -m shazzzbot.health`).
 - Never put a secret in `ARG`, `ENV`, or `COPY`. Image layers keep them.
 - `.dockerignore` is an allowlist, so `.env`, config files, and caches never enter the build context.
@@ -119,12 +118,13 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 ## Security
 
 - Use multi-factor authentication on every account that can push or release.
-- Never commit a token. Discord resets a bot token that GitHub secret scanning finds in a public repository.
+- Never commit a token.
 - Scan the full git history for secrets before the repository goes public. A secret in an old commit is
   public too.
-- Keep GitHub secret scanning and push protection on for the repository.
-- Validate input at every trust boundary with an allowlist: slash-command arguments, autocomplete values,
-  relay replies, Docker API JSON, host files, and the exporter's `tasks.json`.
+- Before a release, make sure that GitHub secret scanning and push protection are on.
+  Also make sure that the **Security** tab offers **Report a vulnerability**.
+- Validate input at every trust boundary: slash-command arguments, autocomplete values,
+  relay replies, Docker API JSON, host files, and helper replies.
 - Each parser has a test with hostile input.
 - Error replies to users stay generic. Details go to the log.
 - Vet each new direct dependency: a real project, the correct name, and active maintenance.
@@ -133,29 +133,27 @@ A rule is a hard rule unless it says "should". A "should" rule is the default, a
 
 ## CI and releases
 
-- CI on a public repository runs only on GitHub-hosted runners. A self-hosted runner would run code from any
-  pull request.
+- Private CI runs the tests, scans, and dependency updates before a change reaches GitHub.
+- Public test CI uses GitHub-hosted runners. The release workflow calls it for `v*` tags.
 - Pin each action to a full commit SHA. Set top-level `permissions: contents: read`.
 - Never put `${{ github.event.* }}` inside a `run:` step. Do not use `pull_request_target`.
-- Protect `main`: no force push, and CI must pass before a merge.
+- A release needs a green private CI run first.
 - Keep changes small, with one purpose each.
 - Commit messages are plain imperative sentences, for example `Defer before the Docker list call`.
   Conventional Commits are not required.
-- Version with SemVer. Stay on 0.y.z while the config format can change. The version is `__version__` in
-  `shazzzbot/__init__.py`.
-- Tag each release `vX.Y.Z` with an annotated tag, and publish a GitHub release with its notes.
-- Releases are source only, with no image or package. The hash-locked `requirements.txt` is the dependency
-  manifest, and GitHub's dependency graph can export an SBOM from it.
+- `VERSION` holds a SemVer version. The bot and the helper read their version from this file.
+- Use an annotated `vX.Y.Z` tag and publish the release notes on GitHub.
+- Every release has a source archive, a digest-pinned image, and helper files. The signed release manifest
+  names the image and lists the source and helper hashes. Before an image-method install, setup verifies it.
 - The license is AGPL-3.0-or-later, in `LICENSE`. Source files carry no license or copyright headers.
 
-## Running the checks
+## Local checks
 
-Local Python can be older than 3.14, so the test and lint commands run in the base image. Run them from the
-repo root:
+Run these checks from the repository root. The test and lint commands use Docker.
 
 ```bash
-./test.sh --cov                         # pytest with the 100% floor from .coveragerc, then mypy
-python3 tools/ascii_guard.py --check    # characters, whole repo
+./test.sh -n 2 tests/test_services.py
+python3 tools/ascii_guard.py --check
 
 # Lint and SAST
 docker run --rm -v "$PWD:/src:ro" -w /src python:3.14.10-slim sh -c \
@@ -164,4 +162,5 @@ docker run --rm -v "$PWD:/src:ro" -w /src python:3.14.10-slim sh -c \
 ```
 
 > [!NOTE]
-> On GitHub, `.github/workflows/ci.yml` runs the same checks on every push and pull request.
+> For a release, run `./test.sh --cov --cov-fail-under=100` on the release tree.
+> Routine CI reports coverage without a minimum.

@@ -1,5 +1,8 @@
 import asyncio
 import io
+import logging
+import math
+import threading
 from array import array
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +14,8 @@ from shazzzbot import bot as B
 from shazzzbot import chartgen as C
 from shazzzbot import charts
 from shazzzbot.panel import WIDTH
-from tests.test_bot import OPER, STRANGER, VIEW_ROLE, VIEWER, channel, cmd_bot, ctx, wire
+from tests.botkit import OPER, STRANGER, VIEW_ROLE, VIEWER, channel, cmd_bot, ctx, wire
+from tests.command_context import completion
 
 NOW = 1_700_000_000.0
 DAY = 86400
@@ -105,7 +109,7 @@ def test_rich_and_text_give_one_embed_per_series_in_order(mode, n):
     assert png is None
     assert [e.title.split(",")[0] for e in embeds] == [s.name for s, _ in picked(keys, history())]
     if mode == "rich":
-        assert [f.name for f in embeds[0].fields] == ["Now", "Peak", "Low", "Average", "Trend"]
+        assert [f.name for f in embeds[0].fields] == ["Now", "Low", "Average", "Trend"]
     else:
         assert "Average" in embeds[0].description and "**Last 1h**" in embeds[0].description
 
@@ -115,6 +119,23 @@ def test_empty_span_says_so():
     for mode in ("rich", "text"):
         embeds, _ = C.build([(cpu, C.rows(history(), cpu, 300, NOW + 3 * DAY))], 300, NOW + 3 * DAY, mode, None, 180)
         assert "No samples in this span." in embeds[0].description
+
+
+@pytest.mark.parametrize(("values", "low", "average"), [
+    ([math.nan, 2, 6, math.nan], "2.0 MB/s", "4.0 MB/s"),
+    ([math.nan, math.nan], "-", "-"),
+])
+def test_text_and_rich_show_a_missing_now_and_only_aggregate_finite_samples(values, low, average):
+    samples = [row(NOW - (len(values) - i) * 30, value) for i, value in enumerate(values)]
+    series = picked(["disk-read"], samples)
+
+    rich, _ = C.build(series, 3600, NOW, "rich", None, 180)
+    assert {f.name: f.value.strip() for f in rich[0].fields[:3]} == {"Now": "-", "Low": low, "Average": average}
+
+    text, _ = C.build(series, 3600, NOW, "text", None, 180)
+    lines = [line.strip() for line in text[0].description.splitlines()]
+    for label, value in (("Now", "-"), ("Low", low), ("Average", average)):
+        assert any(line.split() == [label, *value.split()] for line in lines)
 
 
 def test_worst_case_fits_discord_limits():
@@ -197,6 +218,24 @@ def test_command_lists_options_without_spending_the_cooldown(tmp_path):
     audit(b, c, "sent to DM", series="cpu", span=charts.span(b.window), mode="image")
 
 
+def test_chart_is_not_delivered_after_its_exact_grant_is_revoked(tmp_path, monkeypatch):
+    bot, command = setup(tmp_path)
+    c = caller(STRANGER, ())
+    bot.perm_groups = {"charts": {"users": [STRANGER], "roles": [], "tier": None,
+                                  "grants": [{"command": "chartgen", "option": "series1", "value": "cpu"}]}}
+    build = C.build
+
+    def render(*args):
+        bot.perm_groups.clear()
+        return build(*args)
+
+    monkeypatch.setattr(C, "build", render)
+    run(command, c, "cpu", mode="text")
+    c.author.send.assert_not_awaited()
+    c.respond.assert_awaited_once_with("Not allowed.", ephemeral=True)
+    audit(bot, c, "permission changed")
+
+
 def test_command_dms_the_chart_and_applies_the_cooldown(tmp_path):
     b, cmd = setup(tmp_path)
     c = caller()
@@ -230,20 +269,20 @@ def test_cooldown_expires_and_old_entries_are_pruned(tmp_path, monkeypatch):
 
 def test_global_cap_turns_away_a_second_render(tmp_path, monkeypatch):
     b, cmd = setup(tmp_path)
-    gate = asyncio.Event()
-    started = asyncio.Event()
+    gate, started = threading.Event(), threading.Event()
+    build = C.build
 
-    async def slow(*_args):
+    def slow(*args):
         started.set()
-        await gate.wait()
-        return "sent to DM"
+        gate.wait(5)
+        return build(*args)
 
-    monkeypatch.setattr(C, "deliver", slow)
+    monkeypatch.setattr(C, "build", slow)
 
     async def go():
         first, second = caller(), caller(OPER, ())
         task = asyncio.create_task(cmd.callback(first, "cpu", mode="text"))
-        await started.wait()
+        await asyncio.to_thread(started.wait, 5)
         await cmd.callback(second, "cpu", mode="text")
         assert second.respond.await_args.args[0].startswith("Another chart is rendering")
         second.defer.assert_not_awaited()
@@ -254,16 +293,47 @@ def test_global_cap_turns_away_a_second_render(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("error, start, fallback", [
-    (discord.Forbidden(MagicMock(status=403), "closed"), "I cannot DM you", True),
-    (discord.HTTPException(MagicMock(status=500), "boom"), "That did not work", False),
-    (TimeoutError("budget"), "The Discord rate budget is full", False),
+def test_a_slow_upload_does_not_hold_the_render_lock_or_free_its_callers_cooldown(tmp_path, monkeypatch):
+    b, cmd = setup(tmp_path)
+    gate, started = asyncio.Event(), asyncio.Event()
+
+    async def slow(*_args):
+        started.set()
+        await gate.wait()
+        return "rate budget full"
+
+    monkeypatch.setattr(C, "deliver", slow)
+
+    async def go():
+        first, second = caller(), caller(OPER, ())
+        task = asyncio.create_task(cmd.callback(first, "cpu", mode="text"))
+        await started.wait()
+        await cmd.callback(first, "cpu", mode="text")
+        assert first.respond.await_args.args[0] == "Your last chart is still on its way."
+        monkeypatch.setattr(C, "deliver", AsyncMock(return_value="sent to DM"))
+        await cmd.callback(second, "cpu", mode="text")
+        audit(b, second, "sent to DM", count=2, mode="text")
+        gate.set()
+        await task
+        await cmd.callback(first, "cpu", mode="text")
+        audit(b, first, "sent to DM", count=4, mode="text")
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("error, start, fallback, outcome", [
+    (discord.Forbidden(MagicMock(status=403), "closed"), "I cannot DM you", True, "ephemeral fallback"),
+    (discord.HTTPException(MagicMock(status=500), "boom"), "That did not work", False, "error"),
+    (TimeoutError("budget"), "The Discord rate budget is full", False, "rate budget full"),
 ])
-def test_dm_failures_fall_back_privately(tmp_path, error, start, fallback):
+def test_dm_failures_fall_back_privately(tmp_path, caplog, error, start, fallback, outcome):
     b, cmd = setup(tmp_path)
     c = caller()
     c.author.send = AsyncMock(side_effect=error)
-    run(cmd, c, "cpu", "ram")
+    with caplog.at_level(logging.INFO, logger="shazzzbot.chartgen"):
+        run(cmd, c, "cpu", "ram")
+    assert f"chartgen: {outcome}, 2 series" in caplog.text
+    assert ("rate budget full" in caplog.text) == isinstance(error, TimeoutError)
+    assert "boom" not in caplog.text and all(record.exc_info is None for record in caplog.records)
     args, kwargs = c.respond.await_args
     assert args[0].startswith(start) and kwargs["ephemeral"] is True
     if fallback:
@@ -272,7 +342,18 @@ def test_dm_failures_fall_back_privately(tmp_path, error, start, fallback):
         assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
     else:
         assert "files" not in kwargs
-    audit(b, c, "ephemeral fallback" if fallback else "error", series="cpu,ram", mode="image")
+    audit(b, c, outcome, series="cpu,ram", mode="image")
+
+
+def test_failed_dm_does_not_start_cooldown(tmp_path):
+    _, cmd = setup(tmp_path)
+    c = caller()
+    c.author.send.side_effect = TimeoutError("budget")
+    run(cmd, c, "cpu")
+    assert c.respond.await_args.args[0].startswith("The Discord rate budget is full")
+    c.author.send.side_effect = None
+    run(cmd, c, "cpu")
+    assert c.respond.await_args.args[0] == "Sent to your DMs."
 
 
 @pytest.mark.parametrize("stage", ["defer", "build", "fallback", "dm"])
@@ -302,10 +383,10 @@ def test_audit_fields_are_bounded_single_line_and_keep_the_outcome(tmp_path):
     run(cmd, c, *values, span="1h\n" + "s" * 3000, mode="text\n" + "m" * 3000)
     text = audit(b, c, "options")
     fields = text.removeprefix("/chartgen series=").split(" span=", 1)
-    assert len(fields[0]) <= 200 and "@everyone" in fields[0]
+    assert len(fields[0]) <= 401 and "@\u200beveryone" in fields[0]
     span, rest = fields[1].split(" mode=", 1)
     mode, outcome = rest.split(" outcome=", 1)
-    assert len(span) <= 32 and len(mode) <= 16 and outcome == "options"
+    assert len(span) <= 65 and len(mode) <= 33 and outcome == "options"
     assert c.respond.await_args.kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
 
 
@@ -318,7 +399,7 @@ def test_real_audit_helper_posts_the_caller_and_never_pings(tmp_path):
     run(cmd, c, "@everyone\nnot-a-series", span="1h", mode="text")
     target.send.assert_awaited_once()
     args, kwargs = target.send.await_args
-    assert args[0].startswith(f"<@{VIEWER}> /chartgen series=@everyone not-a-series")
+    assert args[0].startswith(f"<@{VIEWER}> /chartgen series=@\u200beveryone not-a-series")
     assert args[0].endswith("outcome=options")
     assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
 
@@ -342,19 +423,34 @@ def test_autocomplete_callbacks(tmp_path):
     _, cmd = setup(tmp_path)
     series = next(o for o in cmd.options if o.name == "series1").autocomplete
     spans = next(o for o in cmd.options if o.name == "span").autocomplete
-    assert [c.value for c in asyncio.run(series(MagicMock(value="ra")))] == ["ram"]
-    assert asyncio.run(series(MagicMock(value=None)))[0].value == "cpu"
-    assert asyncio.run(spans(MagicMock(value="1"))) == ["15m", "1h", "12h"]
-    assert asyncio.run(spans(MagicMock(value="45m"))) == ["45m"]
-    assert asyncio.run(spans(MagicMock(value=""))) == list(charts.SPANS)
+    assert [c.value for c in asyncio.run(series(completion(cmd, ctx(OPER), "ra", option="series1")))] == ["ram"]
+    assert asyncio.run(series(completion(cmd, ctx(OPER), None, option="series1")))[0].value == "cpu"
+    assert asyncio.run(spans(completion(cmd, ctx(OPER), "1", option="span"))) == ["15m", "1h", "12h"]
+    assert asyncio.run(spans(completion(cmd, ctx(OPER), "45m", option="span"))) == ["45m"]
+    assert asyncio.run(spans(completion(cmd, ctx(OPER), option="span"))) == list(charts.SPANS)
 
 
 def test_chart_commands_share_the_span_autocomplete(tmp_path):
     _, cmds = cmd_bot(tmp_path)
-    window = next(o for o in cmds["charts window"].options if o.name == "span").autocomplete
-    generated = next(o for o in cmds["chartgen"].options if o.name == "span").autocomplete
+    window, generated = cmds["charts window"], cmds["chartgen"]
+
+    def choices(command, typed):
+        spans = next(o for o in command.options if o.name == "span").autocomplete
+        return asyncio.run(spans(completion(command, ctx(OPER), typed, option="span")))
+
     for typed in ("", "1", "45m", None):
-        assert asyncio.run(window(MagicMock(value=typed))) == asyncio.run(generated(MagicMock(value=typed)))
+        assert choices(window, typed) == choices(generated, typed)
+
+
+def test_autocomplete_checks_the_other_selected_options_for_scoped_grants(tmp_path):
+    bot, cmd = setup(tmp_path)
+    bot.perm_groups = {"team": {"tier": None, "users": [STRANGER], "roles": [], "grants": [
+        {"command": "chartgen", "option": "series1", "value": "cpu"}]}}
+    spans = next(o for o in cmd.options if o.name == "span").autocomplete
+    candidate = completion(cmd, ctx(STRANGER), "1", option="span")
+    assert asyncio.run(spans(candidate)) == []
+    candidate.interaction.data["options"].append({"name": "series1", "type": 3, "value": "cpu"})
+    assert asyncio.run(spans(candidate)) == ["15m", "1h", "12h"]
 
 
 @pytest.mark.parametrize("mode", C.MODES)
@@ -380,4 +476,74 @@ def test_chartgen_clamps_requested_and_default_windows_to_retention(tmp_path, mo
         audit(b, c, "sent to DM", span="24h", mode=mode, count=len(windows))
     assert windows == [DAY, DAY]
     spans = next(o for o in cmd.options if o.name == "span").autocomplete
-    assert asyncio.run(spans(MagicMock(value="7d"))) == ["24h"]
+    assert asyncio.run(spans(completion(cmd, ctx(OPER), "7d", option="span"))) == ["24h"]
+
+
+def test_a_failed_dm_acknowledgement_keeps_the_delivery_audit_and_cooldown(tmp_path):
+    bot, command = setup(tmp_path)
+    c = caller()
+
+    async def acknowledge(*args, **kwargs):
+        assert bot.audit.await_args.args[1].endswith("outcome=sent to DM")
+        raise discord.HTTPException(MagicMock(status=500), "failed")
+
+    c.respond.side_effect = acknowledge
+    with pytest.raises(discord.HTTPException):
+        run(command, c, "cpu")
+    c.author.send.assert_awaited_once()
+    audit(bot, c, "sent to DM")
+    again = caller()
+    run(command, again, "cpu")
+    assert "You can request another chart in " in again.respond.await_args.args[0]
+    again.author.send.assert_not_awaited()
+
+
+def test_a_raised_delivery_leaves_no_reservation_or_cooldown(tmp_path, monkeypatch):
+    b, cmd = setup(tmp_path)
+    c = caller()
+    monkeypatch.setattr(C, "deliver", AsyncMock(side_effect=RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        run(cmd, c, "cpu", mode="text")
+    monkeypatch.setattr(C, "deliver", AsyncMock(return_value="sent to DM"))
+    run(cmd, c, "cpu", mode="text")
+    audit(b, c, "sent to DM", count=2, mode="text")
+
+
+def test_deliveries_in_flight_are_capped_bot_wide(tmp_path, monkeypatch):
+    _, cmd = setup(tmp_path)
+    monkeypatch.setattr(C, "SENDING", 1)
+    gate, started = asyncio.Event(), asyncio.Event()
+
+    async def slow(*_args):
+        started.set()
+        await gate.wait()
+        return "sent to DM"
+
+    monkeypatch.setattr(C, "deliver", slow)
+
+    async def go():
+        first, second = caller(), caller(OPER, ())
+        task = asyncio.create_task(cmd.callback(first, "cpu", mode="text"))
+        await started.wait()
+        await cmd.callback(second, "cpu", mode="text")
+        assert second.respond.await_args.args[0].startswith("Another chart is rendering")
+        gate.set()
+        await task
+    asyncio.run(go())
+
+
+def test_closed_dms_do_not_fall_back_after_the_caller_loses_view_access(tmp_path):
+    b, cmd = setup(tmp_path)
+    c = caller()
+    error = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "closed DMs")
+
+    async def send(**kwargs):
+        assert kwargs["files"]
+        c.guild.fetch_member.side_effect = lambda _: type(c.author)(id=VIEWER, roles=[])
+        raise error
+
+    c.author.send.side_effect = send
+    run(cmd, c, "cpu")
+    c.author.send.assert_awaited_once()
+    c.respond.assert_awaited_once_with("Not allowed.", ephemeral=True)
+    audit(b, c, "permission changed", series="cpu", mode="image")

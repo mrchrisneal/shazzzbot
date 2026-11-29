@@ -1,6 +1,7 @@
 {
   "format": 1,
-  "_comment": "Scripts and Compose files are root-trusted; script_binaries opt in, and flash SMB must be read-only.",
+  "profile": "full",
+  "_comment": "Telemetry reads are opt-in. Scripts and Compose files are root-trusted; script_binaries opt in, and flash SMB must be read-only.",
   "socket_uid": 0,
   "socket_gid": 10001,
   "peer_uids": [10001],

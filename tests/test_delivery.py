@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import math
 from datetime import UTC, datetime
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,9 +10,109 @@ import discord
 import pytest
 
 from shazzzbot import bot as B
+from shazzzbot import commands as C
 from shazzzbot import delivery, panel, view
+from shazzzbot.boards import Message
 from shazzzbot.config import IMAGE_FLOOR, Output
-from tests.test_bot import PANEL, VIEW_ROLE, VIEWER, channel, commands, ctx, edited, make_bot, wire
+from tests.botkit import PANEL, VIEW_ROLE, VIEWER, channel, commands, ctx, edited, make_bot, wire
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_blocker_preserves_due_and_wanted_side_effect(monkeypatch, force):
+    monkeypatch.setattr(delivery.time, "time", lambda: 100)
+    monkeypatch.setattr(delivery.time, "monotonic", lambda: 100)
+    combinations = product([(), ("system",)], [None, (), ("system",)], [None, ("system",)],
+                           [False, True], [False, True], [0, 110], [0, 110], [0, 90], [None, 1], [0, 1])
+    for selected, old, expected, wants, wanted, retry, owner_retry, uploaded, mid, slot in combinations:
+        bot = SimpleNamespace(_wants_images=lambda _message, wants=wants: wants, _image_retry=retry,
+                              _upload_at=uploaded, _image_spacing=20, _slot=lambda _every: 1)
+        message = Message(PANEL, message_id=mid, image_keys=old, expected=expected,
+                          image_wanted=wanted, image_slot=slot,
+                          owner=SimpleNamespace(retry_at=owner_retry))
+        monkeypatch.setattr(delivery, "keys", lambda _bot, _message, selected=selected: selected)
+        original_wants = bool(selected) if expected is not None else wants
+        original_wanted = wanted
+        if not original_wants or not selected and bool(old):
+            original = old != ()
+        else:
+            original_wanted |= force or selected != old
+            original = (100 >= max(retry, owner_retry) and 100 - uploaded >= 20
+                        and (force or original_wanted or mid is None or slot != 1))
+        assert delivery.due(bot, message, force) == original
+        assert message.image_wanted == original_wanted
+
+
+@pytest.mark.parametrize(("gate", "eligible"), [("nothing", None), ("media_lock", None),
+                                              ("retry", 140), ("spacing", 125), ("cadence", 160),
+                                              ("queue", 180), ("budget", 190), ("queue", math.inf)])
+def test_deferral_logs_each_gate_change_with_its_own_deadline(tmp_path, monkeypatch, caplog, gate, eligible):
+    bot = make_bot(tmp_path)
+    monkeypatch.setattr(delivery.time, "time", lambda: 100)
+    monkeypatch.setattr(delivery.time, "monotonic", lambda: 50)
+    monkeypatch.setattr(bot, "_boundary", lambda *_args: 160)
+    message = bot.main
+    bot._image_retry, message.retry_at = 120, 130
+    message.owner = SimpleNamespace(retry_at=140)
+    bot._upload_at, bot._image_spacing = 0, 75
+    monkeypatch.setattr(delivery, "message_schedule", lambda *_args: {delivery.identity(message): [eligible]})
+    caplog.set_level(logging.DEBUG, logger="shazzzbot")
+    caplog.clear()
+    delivery.deferred(bot, message, gate, eligible if gate == "budget" else None)
+    delivery.deferred(bot, message, gate, eligible)
+    assert len(caplog.records) == 1 and message.gate == gate
+    assert f"gate={gate}" in caplog.text
+    if eligible is None or not math.isfinite(eligible):
+        assert "eligible=unknown" in caplog.text and "wait=" not in caplog.text
+    else:
+        assert f"eligible={eligible:.3f}" in caplog.text
+        assert f"wait={eligible - 100:.0f}s" in caplog.text
+    delivery.deferred(bot, message, "changed")
+    delivery.deferred(bot, message, gate, eligible if gate == "budget" else None)
+    assert len(caplog.records) == 3
+
+
+def test_queue_without_a_planned_deadline_is_unknown(tmp_path, monkeypatch, caplog):
+    bot = make_bot(tmp_path)
+    monkeypatch.setattr(delivery, "message_schedule", lambda *_args: {})
+    caplog.set_level(logging.DEBUG, logger="shazzzbot")
+    delivery.deferred(bot, bot.main, "queue")
+    assert "gate=queue eligible=unknown" in caplog.text
+
+
+def test_restored_delivery_summary_has_only_numeric_budget_data(tmp_path, monkeypatch, caplog):
+    bot = make_bot(tmp_path)
+    monkeypatch.setattr(delivery.time, "time", lambda: 100)
+    bot._upload_wall, bot._image_retry, bot._image_spacing = 80, 130, 90
+    bot.rate_budget.buckets = {"secret-route": B.discordlog.Bucket(5, 0, 140, 60),
+                               "secret-other": B.discordlog.Bucket(10, 9, 200, 60)}
+    caplog.set_level(logging.INFO, logger="shazzzbot")
+    caplog.clear()
+    delivery.restored(bot)
+    assert "upload_age=20s spacing=90s retry=30s buckets=2 slowest=0/5" in caplog.text
+    assert "secret" not in caplog.text
+    bot._upload_wall, bot._image_retry = None, 0
+    bot.rate_budget.buckets.clear()
+    delivery.restored(bot)
+    assert "upload_age=none spacing=90s retry=0s buckets=0 slowest=none" in caplog.text
+
+
+@pytest.mark.parametrize("failure", [None, TimeoutError(), discord.Forbidden(MagicMock(status=403), "private")])
+def test_only_a_successful_upload_resets_the_deferred_gate(tmp_path, monkeypatch, failure):
+    bot = make_bot(tmp_path)
+    message = bot.main
+    message.gate = "spacing"
+    send = AsyncMock(return_value=MagicMock(), side_effect=failure)
+    monkeypatch.setattr(delivery, "prepare", lambda _bot, _message, embeds, _upload: embeds)
+    async def run():
+        if failure is None:
+            await delivery.transmit(bot, message, send, [], [MagicMock()], ("system",), True,
+                                    upload_wait=1, image_wait=1)
+        else:
+            with pytest.raises(type(failure)):
+                await delivery.transmit(bot, message, send, [], [MagicMock()], ("system",), True,
+                                        upload_wait=1, image_wait=1)
+    asyncio.run(run())
+    assert message.gate == ("spacing" if failure is not None else None)
 
 
 def cards():
@@ -353,7 +455,7 @@ def test_private_reply_recovers_spacing_only_when_it_uploaded_images(tmp_path, u
     b._image_spacing = delivery.MAX_IMAGE_SPACING
     b.status_reply = AsyncMock(return_value=([], [MagicMock()] if uploaded else []))
     b._save_state = MagicMock()
-    B.register(b)
+    C.register(b)
     context = ctx(VIEWER, [VIEW_ROLE])
     asyncio.run(commands(b)["status"].callback(context))
     assert b._image_spacing == delivery.MAX_IMAGE_SPACING * (0.8 if uploaded else 1)
@@ -365,7 +467,7 @@ def test_failed_private_upload_does_not_decay_or_persist_spacing(tmp_path):
     b._image_spacing = delivery.MAX_IMAGE_SPACING
     b.status_reply = AsyncMock(return_value=([], [MagicMock()]))
     b._save_state = MagicMock()
-    B.register(b)
+    C.register(b)
     context = ctx(VIEWER, [VIEW_ROLE])
     context.respond.side_effect = discord.HTTPException(MagicMock(status=500), "failed")
     with pytest.raises(discord.HTTPException):
@@ -392,7 +494,7 @@ def test_saved_upload_timestamps_cannot_escape_safe_wall_clock_bounds(tmp_path, 
     import json
 
     from shazzzbot import bot as B
-    from tests.test_bot import make_bot
+    from tests.botkit import make_bot
 
     monkeypatch.setattr(B.time, "time", lambda: 1700000000.0)
     b = make_bot(tmp_path)

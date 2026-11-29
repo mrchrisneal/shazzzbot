@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 from shazzzbot import bot as B
 from shazzzbot import delivery, panel, view
 from shazzzbot.config import IMAGE_FLOOR, Output
-from tests.test_bot import PANEL, channel, edited, make_bot
+from tests.botkit import PANEL, channel, edited, make_bot
 
 
 def test_two_image_channels_due_on_one_boundary_use_distinct_ticks_and_real_footers(tmp_path, monkeypatch):

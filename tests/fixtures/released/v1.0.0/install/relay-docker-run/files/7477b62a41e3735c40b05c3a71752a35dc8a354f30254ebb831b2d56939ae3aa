@@ -1,0 +1,1 @@
+{"app": "/capture/install/relay-docker-run/app", "files": {".env": "d537e464e93e6d348a7692a0ed1d44710a5eddecb2ecb538ad77dabce654f09c"}, "format": 2, "host": "11111111111111111111111111111111", "install_id": "2572d961891c96fab63172be029d006c", "method": "docker-run", "ref": "v1.0.0", "role": "relay"}

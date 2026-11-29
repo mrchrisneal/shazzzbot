@@ -1,6 +1,7 @@
 """Shared read-only forge transport and normalized panel entries."""
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from .panel import CRITICAL, FINE, clip
 
 TIMEOUT = aiohttp.ClientTimeout(total=10, connect=3)
 BODY_LIMIT = 1024 * 1024
+EXPIRY_HEADER = "GitHub-Authentication-Token-Expiration"
+log = logging.getLogger(__name__)
 
 
 class Problem(Exception):
@@ -36,6 +39,7 @@ class Entry:
     at: float | None = None
     level: int = FINE
     finished: float | None = None
+    workflow: str = ""
 
 
 def clean(value: str, token: str, limit: int = 80) -> str:
@@ -81,6 +85,16 @@ def stamp(value: object) -> float | None:
         return None
 
 
+def expiry(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(value.strip().replace(" UTC", " +0000"), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except (ValueError, OverflowError):
+        log.debug("ignored a malformed %s header", EXPIRY_HEADER)
+        return None
+
+
 def ci(value: object) -> tuple[str, int]:
     if value in ("success", "neutral"):
         return "pass", FINE
@@ -102,18 +116,22 @@ class API:
         self.slots = asyncio.Semaphore(4)
         self.auth_failed = False
         self.recent_runs = False
+        self.commit_limit = 3
+        self.expires: float | None = None
+        self.root = ""
+        self.tasks: dict[int, str] = {}
 
     def text(self, value: object, limit: int = 80) -> str:
         if not isinstance(value, str):
             raise Problem("invalid data")
         return display(value, self.token, self.base, limit)
 
-    async def get(self, path: str, params: Mapping[str, str | int] | None = None) -> object:
-        key = (path, tuple(sorted((k, str(v)) for k, v in (params or {}).items())))
+    async def get(self, path: str, params: Mapping[str, str | int] | None = None, root: bool = False) -> object:
+        key = (root, path, tuple(sorted((k, str(v)) for k, v in (params or {}).items())))
         async with self.locks.setdefault(key, asyncio.Lock()):
             if key not in self.cache:
                 try:
-                    self.cache[key] = await self._get(path, params)
+                    self.cache[key] = await self._get(path, params, root)
                 except Problem as error:
                     self.cache[key] = error
             result = self.cache[key]
@@ -121,14 +139,18 @@ class API:
             raise result
         return result
 
-    async def _get(self, path: str, params: Mapping[str, str | int] | None) -> object:
+    async def _get(self, path: str, params: Mapping[str, str | int] | None, root: bool = False) -> object:
         async with self.slots:
-            if self.auth_failed:
+            if self.auth_failed and not root:
                 raise Problem("auth failed", 401)
+            url = (self.root if root else self.base) + path
+            headers = {"Accept": "application/json"} if root else self.headers
             try:
-                async with self.session.get(self.base + path, params=params, headers=self.headers,
+                async with self.session.get(url, params=params, headers=headers,
                                            timeout=TIMEOUT, allow_redirects=False) as response:
-                    if response.status in (401, 403):
+                    if not root and (expires := expiry(response.headers.get(EXPIRY_HEADER))) is not None:
+                        self.expires = expires
+                    if not root and response.status in (401, 403):
                         self.auth_failed = response.status == 401
                         raise Problem("auth failed", response.status)
                     if response.status != 200:
@@ -199,7 +221,7 @@ async def commits(api: API, repo: str, path: str, params: Mapping[str, str | int
             raise
         rows = []
     out = []
-    for row in rows[:3]:
+    for row in rows[:api.commit_limit]:
         sha = api.text(row.get("sha"), 64)
         if not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", sha):
             raise Problem("invalid data")

@@ -1,9 +1,16 @@
 import asyncio
+import errno
+import logging
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from shazzzbot import ups
+
+
+@pytest.fixture(autouse=True)
+def fresh_failure_state(monkeypatch):
+    monkeypatch.setattr(ups, "_failure", None)
 
 
 @pytest.mark.parametrize("value,expected", [("unit@nut", ("unit", "nut", 3493)),
@@ -59,23 +66,24 @@ def connection(monkeypatch, responses):
 
 def replies(state="OL CHRG"):
     return [f'VAR unit ups.status "{state}"\n'.encode(), b'VAR unit battery.charge "97"\r\n',
-            b'VAR unit battery.runtime "2520"\n', b'VAR unit ups.load "23"\n']
+            b'VAR unit battery.runtime "2520"\n', b'VAR unit ups.load "23"\n', b"ERR VAR-NOT-SUPPORTED\n",
+            b'VAR unit ups.realpower.nominal "500"\n']
 
 
 def test_client_sends_only_fixed_read_only_get_requests_and_closes(monkeypatch):
     reader, writer, connect = connection(monkeypatch, replies())
     result = asyncio.run(ups.read("unit@nut"))
-    assert result == ups.Reading(("OL", "CHRG"), 97, 2520, 23)
+    assert result == ups.Reading(("OL", "CHRG"), 97, 2520, 23, 115, True)
     connect.assert_awaited_once_with("nut", 3493, limit=ups.MAX_BYTES)
     assert [call.args[0] for call in writer.write.call_args_list] == [
         f"GET VAR unit {variable}\n".encode() for variable in ups.VARIABLES]
-    assert reader.readline.await_count == writer.drain.await_count == 4
+    assert reader.readline.await_count == writer.drain.await_count == 6
     writer.close.assert_called_once_with()
     writer.wait_closed.assert_awaited_once_with()
 
 
 def test_unsupported_values_are_unknown_and_cleanup_errors_do_not_discard_data(monkeypatch):
-    _, writer, _ = connection(monkeypatch, [replies()[0], *[b"ERR VAR-NOT-SUPPORTED\n"] * 3])
+    _, writer, _ = connection(monkeypatch, [replies()[0], *[b"ERR VAR-NOT-SUPPORTED\n"] * 5])
     writer.wait_closed.side_effect = OSError("closed")
     result = asyncio.run(ups.read("unit@nut"))
     assert result == ups.Reading(("OL", "CHRG"))
@@ -134,3 +142,38 @@ def test_cancellation_closes_the_connection_and_propagates(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(ups.read("unit@nut"))
     writer.close.assert_called_once_with()
+
+
+
+@pytest.mark.parametrize("values,watts,estimated", [
+    ({"ups.load": "23", "ups.realpower": "0", "ups.realpower.nominal": "500"}, 0, False),
+    ({"ups.load": "23", "ups.realpower": "nan", "ups.realpower.nominal": "500"}, 115, True),
+    ({"ups.load": "23", "ups.realpower.nominal": "500"}, 115, True),
+    ({"ups.load": "1000", "ups.realpower.nominal": "100000"}, None, False),
+    ({"ups.load": "inf", "ups.realpower.nominal": "500"}, None, False),
+    ({"ups.load": "23"}, None, False),
+    ({"ups.realpower": "140"}, 140, False),
+    ({"ups.realpower": "100001", "ups.realpower.nominal": "x"}, None, False),
+])
+def test_watts_prefer_the_measured_reading_then_a_bounded_estimate(values, watts, estimated):
+    reading = ups.parse({"ups.status": "OL", **values})
+    assert (reading.watts, reading.estimated) == (watts, estimated)
+
+
+def test_failures_warn_once_per_category_and_recovery_is_logged(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, "shazzzbot.ups")
+    monkeypatch.setattr(ups, "_failure", None)
+    refused = ConnectionRefusedError(errno.ECONNREFUSED, "192.0.2.9 refused")
+    connect = AsyncMock(side_effect=[refused, refused, OSError("192.0.2.9"), TimeoutError()])
+    monkeypatch.setattr(ups.asyncio, "open_connection", connect)
+    for endpoint in ["unit@192.0.2.9"] * 4 + ["bad target"]:
+        assert asyncio.run(ups.read(endpoint)) == ups.Reading()
+    for _ in range(2):
+        connection(monkeypatch, replies())
+        assert asyncio.run(ups.read("unit@192.0.2.9")).status == ("OL", "CHRG")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["UPS monitoring failed: ECONNREFUSED", "UPS monitoring failed: OSError",
+                        "UPS monitoring failed: timeout", "UPS monitoring failed: malformed"]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.INFO] == ["UPS monitoring recovered"]
+    assert sum(r.levelno == logging.DEBUG for r in caplog.records) == 7
+    assert "192.0.2.9" not in caplog.text

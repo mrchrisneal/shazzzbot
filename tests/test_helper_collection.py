@@ -6,13 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from shazzzbot.helper import smartini
 from shazzzbot.helper.platforms import task_parsing, tasks
 from tests.test_helper_support import CRON, MONITOR, source_paths, tree
 
 
 def test_smart_warnings_skip_acknowledged():
-    assert task_parsing.smart_warnings(MONITOR) == ["cache2", "disk2", "disk2"]
-    assert task_parsing.smart_warnings("") == []
+    assert smartini.warnings(smartini.flags(MONITOR)) == ["cache2", "disk2", "disk2"]
+    assert smartini.flags("") == {}
 
 
 def test_parse_cron_names_and_runparts():

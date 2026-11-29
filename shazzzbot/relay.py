@@ -9,12 +9,15 @@ import collections
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
+import math
 import os
 import re
 import secrets
 import socket
 import ssl
+import stat
 
 # Only to run openssl with fixed arguments. reviewed 2026-11
 import subprocess  # nosec B404
@@ -26,7 +29,7 @@ import aiohttp
 from aiohttp import abc, web
 from aiohttp.typedefs import Handler
 
-from . import __version__, health, services
+from . import __version__, health, logsetup, services, upgradegate
 from .helper.constants import version_number
 from .panel import CRITICAL, FINE, WARNING
 
@@ -41,6 +44,8 @@ SIEGE, LOCKDOWN_FOR = 30, 3600.0
 PORT = 8443
 CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=30)
 PING_TIMEOUT = aiohttp.ClientTimeout(total=10)
+PROBE_REPLY_LIMIT = 64 * 1024
+PING_REPLY_LIMIT = 4 * 1024
 Probe = tuple[bool, str, float]
 REFUSED = ("bad target", "not allowed", "not public", "DNS")
 
@@ -73,8 +78,8 @@ class Relay(NamedTuple):
 class Guard:
     """Bans an address for BAN_FOR after FAILS bad keys within FAIL_WINDOW, or KNOWN_FAILS once it has used the right
     key, so a client with a stale key is not shut out at once. SIEGE refusals within that window, from
-    any mix of addresses, start a lockdown: only addresses that have used the right key are served until LOCKDOWN_FOR
-    passes without such a flood. Kept in memory, so restarting the relay lifts every ban."""
+    any mix of addresses, start a fixed lockdown: only addresses that have used the right key are served during it.
+    Kept in memory, so restarting the relay lifts every ban."""
 
     def __init__(self) -> None:
         self.fails: dict[str, list[float]] = {}
@@ -82,11 +87,14 @@ class Guard:
         self.known: set[str] = set()
         self.recent: collections.deque[float] = collections.deque(maxlen=SIEGE)
         self.locked_until = 0.0
+        self.locked_refusals = 0
 
     def admits(self, ip: str, now: float) -> bool:
         if self.locked_until and now >= self.locked_until:
             self.locked_until = 0.0
-            log.warning("lockdown over")
+            log.warning("lockdown over after %d refusals during the lock", self.locked_refusals)
+            self.locked_refusals = 0
+            self.recent.clear()
         if self.banned.get(ip, 0.0) > now:
             return False
         if ip in self.known:
@@ -118,11 +126,13 @@ class Guard:
             log.info("%s used the right key; a lockdown will not refuse it", ip)
 
     def _refused(self, now: float) -> None:
+        if self.locked_until:
+            self.locked_refusals += 1
+            return
         self.recent.append(now)
         if len(self.recent) == SIEGE and self.recent[0] > now - FAIL_WINDOW:
-            if not self.locked_until:
-                log.warning("lockdown: %d refusals in %.0f minutes; serving only addresses that used the right key",
-                            SIEGE, FAIL_WINDOW / 60)
+            log.warning("lockdown: %d refusals in %.0f minutes; serving only addresses that used the right key",
+                        SIEGE, FAIL_WINDOW / 60)
             self.locked_until = now + LOCKDOWN_FOR
 
 
@@ -177,8 +187,31 @@ async def tcp(ip: str, port: int) -> Probe:
     return True, f"{ms:.0f}ms", ms
 
 
+_LOGGABLE = re.compile(r"[A-Za-z0-9.:-]{1,100}")
+
+
+def loggable(host: str) -> str:
+    """The host when it is a plain name or IP, so a malformed target cannot carry secrets into the log."""
+    return host if _LOGGABLE.fullmatch(host) else ""
+
+
+def hostname(url: str) -> str:
+    try:
+        return loggable(urlsplit(url).hostname or "")
+    except ValueError:
+        return ""
+
+
 async def run(t: dict, allow: list[str], http: aiohttp.ClientSession) -> Probe:
     """One target: {"url": "https://host/path", "expect": "text"} or {"tcp": "host:port"}."""
+    ok, text, ms = result = await _run(t, allow, http)
+    kind, host = ("tcp", loggable(str(t["tcp"]).rpartition(":")[0].strip("[]"))) if "tcp" in t else \
+        ("url", hostname(str(t.get("url", ""))))
+    log.debug("probe %s %r: %s %r in %.0fms", kind, host, "ok" if ok else "failed", text[:100], ms)
+    return result
+
+
+async def _run(t: dict, allow: list[str], http: aiohttp.ClientSession) -> Probe:
     try:
         if "tcp" in t:
             host, _, port_s = str(t["tcp"]).rpartition(":")
@@ -214,7 +247,8 @@ def accepted_keys(key: str) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
-def app(key: str, allow: list[str], http: aiohttp.ClientSession) -> web.Application:
+def app(key: str, allow: list[str], http: aiohttp.ClientSession, *,
+        upgrade: upgradegate.Gate | None = None) -> web.Application:
     gate, guard = asyncio.Semaphore(16), Guard()
     keys = [f"Bearer {token}".encode() for token in accepted_keys(key)]
 
@@ -245,6 +279,8 @@ def app(key: str, allow: list[str], http: aiohttp.ClientSession) -> web.Applicat
         return web.json_response({"ok": True, "protocol": PROTOCOL, "version": __version__})
 
     async def probe(req: web.Request) -> web.Response:
+        if upgrade is not None and not upgrade.active:
+            raise web.HTTPServiceUnavailable()
         try:
             body = await req.json()
             wire(body)
@@ -267,10 +303,19 @@ def app(key: str, allow: list[str], http: aiohttp.ClientSession) -> web.Applicat
     return a
 
 
-def credentials(d: str) -> tuple[str, str, str, bool]:
+def credentials(d: str, *, existing: bool = False) -> tuple[str, str, str, bool]:
     """(API key, cert path, private key path, newly made). Made on first start and kept in d."""
     keyfile, cert, pkey = (os.path.join(d, n) for n in ("api.key", "cert.pem", "key.pem"))
-    made = not os.path.exists(keyfile)
+    if existing:
+        try:
+            for path in (keyfile, cert, pkey):
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() \
+                        or info.st_mode & (0o022 if path == cert else 0o077) or not info.st_size:
+                    raise ValueError("invalid copied relay credential")
+        except (OSError, ValueError):
+            raise SystemExit("The data generation needs the existing relay key and TLS identity") from None
+    made = not existing and not os.path.exists(keyfile)
     if made:
         # Fixed arguments; the only variables are paths under RELAY_DIR. reviewed 2026-11
         subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",  # nosec B603
@@ -296,14 +341,23 @@ def server_tls(cert: str, pkey: str) -> ssl.SSLContext:
     return ctx
 
 
-async def serve(key: str, allow: list[str], ctx: ssl.SSLContext, port: int) -> None:
+async def serve(key: str, allow: list[str], ctx: ssl.SSLContext, port: int, *,
+                upgrade: upgradegate.Gate | None = None) -> None:
+    def trial_heartbeat() -> bool:
+        health.beat(BEAT_EVERY, trial=True)
+        return True
+
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=GuardResolver())) as http:
-        runner = web.AppRunner(app(key, allow, http))
+        runner = web.AppRunner(app(key, allow, http, upgrade=upgrade))
         await runner.setup()
         # Every interface inside the container; compose decides which host address publishes it. reviewed 2026-11
         await web.TCPSite(runner, "0.0.0.0", port, ssl_context=ctx).start()  # nosec B104
         log.info("relay listening on %d for %s", port, " ".join(allow))
         try:
+            if upgrade is not None:
+                if not upgrade.committed():
+                    await upgrade.wait(trial_heartbeat)
+                upgrade.active = True
             while True:
                 health.beat(BEAT_EVERY)
                 await asyncio.sleep(BEAT_EVERY)
@@ -313,20 +367,41 @@ async def serve(key: str, allow: list[str], ctx: ssl.SSLContext, port: int) -> N
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    level = os.environ.get("LOG_LEVEL", "info").lower()
+    if level not in logsetup.LEVELS:
+        raise SystemExit(f"LOG_LEVEL must be one of {', '.join(logsetup.LEVELS)}")
+    logsetup.configure(level, 0)
     allow = allowlist(os.environ.get("RELAY_ALLOW", ""))
     if not allow:
         raise SystemExit("RELAY_ALLOW is not set: list the hostnames or IPs this relay may probe, e.g. example.com")
     d = os.environ.get("RELAY_DIR", "/data")
-    key, cert, pkey, made = credentials(d)
+    gate = upgradegate.from_environment()
+    key, cert, pkey, made = credentials(d, existing=True) if gate.generation else credentials(d)
     accepted_keys(key)
     fp = fingerprint(cert)
     port = PORT
     if made:
-        log.info("first start: add these lines to the bot's .env\n\nRELAY_URL=https://<this machine's address>:%d\n"
-                 "RELAY_KEY=%s\nRELAY_FINGERPRINT=%s\n", port, key, fp)
+        log.info("first start: relay setup prints the pairing line; certificate SHA-256=%s; relay data in %s", fp, d)
     else:
-        log.info("RELAY_FINGERPRINT=%s (the key is in %s)", fp, os.path.join(d, "api.key"))
-    asyncio.run(serve(key, allow, server_tls(cert, pkey), port))
+        log.info("certificate SHA-256=%s; relay data in %s", fp, d)
+    args = key, allow, server_tls(cert, pkey), port
+    asyncio.run(serve(*args, upgrade=gate) if gate.generation else serve(*args))
+
+
+async def _read_reply(resp: aiohttp.ClientResponse, limit: int) -> object:
+    if resp.status != 200:
+        log.debug("relay reply refused: HTTP %d", resp.status)
+        raise ValueError("unexpected HTTP status")
+    if resp.content_type != "application/json":
+        raise ValueError("unexpected content type")
+    if resp.content_length is not None and resp.content_length > limit:
+        raise ValueError("reply too large")
+    body = bytearray()
+    async for chunk in resp.content.iter_chunked(8192):
+        if len(body) + len(chunk) > limit:
+            raise ValueError("reply too large")
+        body.extend(chunk)
+    return json.loads(body.decode("utf-8"))
 
 
 async def ask(http: aiohttp.ClientSession, r: Relay, targets: list[dict]) -> list[Probe] | None:
@@ -335,17 +410,32 @@ async def ask(http: aiohttp.ClientSession, r: Relay, targets: list[dict]) -> lis
         async with http.post(r.url.rstrip("/") + "/v1/probe",
                              json={"protocol": PROTOCOL, "version": __version__, "targets": targets},
                              headers={"Authorization": f"Bearer {r.key}"}, timeout=CLIENT_TIMEOUT,
-                             ssl=aiohttp.Fingerprint(bytes.fromhex(r.fingerprint))) as resp:
-            resp.raise_for_status()
-            body = await resp.json()
+                             ssl=aiohttp.Fingerprint(bytes.fromhex(r.fingerprint)), allow_redirects=False) as resp:
+            body = await _read_reply(resp, PROBE_REPLY_LIMIT)
             wire(body)
-            got = [(bool(ok), str(text), float(ms)) for ok, text, ms in body["results"]]
+            rows = body.get("results") if isinstance(body, dict) else None
+            if not isinstance(rows, list) or len(rows) != len(targets):
+                raise ValueError("invalid result count")
+            got: list[Probe] = []
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 3:
+                    raise ValueError("invalid result row")
+                ok, reason, ms = row
+                if type(ok) is not bool or not isinstance(reason, str) or type(ms) not in (int, float):
+                    raise ValueError("invalid result fields")
+                if not math.isfinite(ms) or ms < 0:
+                    raise ValueError("invalid result timing")
+                got.append((ok, reason, float(ms)))
     except aiohttp.ServerFingerprintMismatch:
-        log.error("relay certificate does not match RELAY_FINGERPRINT; refusing to use it")
+        log.error("relay certificate does not match its pinned fingerprint; refusing to use it")
         return None
-    except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError):
+    except (aiohttp.ClientError, OSError) as e:
+        log.debug("relay %r unreachable: %s", hostname(r.url), type(e).__name__)
         return None
-    return got if len(got) == len(targets) else None
+    except (ValueError, TypeError, OverflowError, RecursionError) as e:
+        log.debug("relay bad probe reply: %s", type(e).__name__)
+        return None
+    return got
 
 
 async def ping(http: aiohttp.ClientSession, r: Relay) -> tuple[int, float, str, str | None]:
@@ -354,16 +444,20 @@ async def ping(http: aiohttp.ClientSession, r: Relay) -> tuple[int, float, str, 
     try:
         async with http.get(r.url.rstrip("/") + "/v1/ping", headers={"Authorization": f"Bearer {r.key}"},
                             params={"protocol": str(PROTOCOL), "version": __version__},
-                            timeout=PING_TIMEOUT, ssl=aiohttp.Fingerprint(bytes.fromhex(r.fingerprint))) as resp:
-            resp.raise_for_status()
-            body = await resp.json()
+                            timeout=PING_TIMEOUT, ssl=aiohttp.Fingerprint(bytes.fromhex(r.fingerprint)),
+                            allow_redirects=False) as resp:
+            body = await _read_reply(resp, PING_REPLY_LIMIT)
             if not isinstance(body, dict) or body.get("ok") is not True:
                 raise ValueError("invalid ping reply")
             version = wire(body)
     except aiohttp.ServerFingerprintMismatch:
-        return CRITICAL, 0.0, "certificate does not match its RELAY_FINGERPRINT", None
-    except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-        return WARNING, 0.0, f"unreachable ({type(e).__name__}: {e})", None
+        return CRITICAL, 0.0, "certificate does not match its pinned fingerprint", None
+    except (aiohttp.ClientError, OSError) as e:
+        log.debug("relay ping unreachable: %s", type(e).__name__)
+        return WARNING, 0.0, "unreachable", None
+    except (ValueError, TypeError, RecursionError) as e:
+        log.debug("relay bad ping reply: %s", type(e).__name__)
+        return WARNING, 0.0, "bad reply", None
     return FINE, (time.perf_counter() - t0) * 1000, "", version
 
 

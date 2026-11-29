@@ -1,4 +1,5 @@
 """One section, three looks: a monospace text table, a rich embed of fields, or a PNG drawn here."""
+import functools
 import io
 import math
 import os
@@ -11,7 +12,7 @@ from textwrap import wrap
 import discord
 from PIL import Image, ImageDraw, ImageFont
 
-from . import __version__, charts, panel, renderbudget
+from . import __version__, charts, glyphs, panel, renderbudget
 from .charts import BG, DIM, FONT_DIR, GREEN, PANEL, RED, TEXT, YELLOW, _fonts, text_width
 from .glyphs import PAUSE, PLAY, STOP
 from .panel import (
@@ -107,6 +108,11 @@ def _live(s: Section, view: str) -> list[Part]:
     return [p for p in parts(s) if len(p.rows) > p.heads and (not p.only or view in p.only.split())]
 
 
+def _dot(kind: str) -> str:
+    return glyphs.UNRAID[kind[2:].partition("-")[0]] if kind.startswith("u:") \
+        and glyphs.UNRAID_COLOR.fullmatch(kind[2:]) else ""
+
+
 def _lines(p: Part, status: bool) -> list[tuple[int, str]]:
     if p.heading != ISSUES and any(lv == MORE for lv, _ in p.rows):
         keep = [i for i, (lv, _) in enumerate(p.rows) if lv != MORE]
@@ -128,7 +134,7 @@ def _lines(p: Part, status: bool) -> list[tuple[int, str]]:
                 for i, line in enumerate(wrap(re.sub(" {3,}", "  ", cells[0]), width))]
     if n == 1 and p.cut is None:
         return [(lv, cells[0]) for lv, cells in p.rows]
-    if p.icons:
+    if p.icons and not p.disk_icons:
         lines = grid(p.rows, p.align or "l" * n, p.cut or 0, WIDTH - ICON_TEXT_WIDTH, p.marks)
         return [(lv, (_state_icon(p.icons[i], lv) + " " if p.icons[i] in ("run", "pause", "stop")
                       else " " * ICON_TEXT_WIDTH) + line) for i, (lv, line) in enumerate(lines)]
@@ -243,17 +249,19 @@ def _styled(chars: list[tuple[str, str]]) -> str:
     return "".join(out) + ("\x1b[0m" if current else "")
 
 
-def _text_rows(p: Part, rows: list[tuple[int, str]], status: bool) -> list[tuple[int, str]]:
+def _text_rows(p: Part, rows: list[tuple[int, str]], status: bool) -> tuple[list[tuple[int, str]], list[str]]:
     width = WIDTH if status else WIDTH + 3
     indent = max(6, max((len(cells[0]) for lv, cells in p.rows if lv != MORE), default=0)) + 2 \
-        if p.grid else ICON_TEXT_WIDTH if p.icons else 0
+        if p.grid else ICON_TEXT_WIDTH if p.icons and not p.disk_icons else 0
     indent = min(indent, max(0, width - 6))
     expanded = [(lv if i == 0 else CONT, line, n if i == 0 else -1)
                 for n, (lv, text) in enumerate(rows)
                 for i, line in enumerate(_ansi_wrap(text, width - (2 if lv == MORE and not status else 0),
                                                     2 if lv == MORE and not status else indent))]
     levels = _logical_levels([(lv, _ansi_levels(line)) for lv, line, _ in expanded])
-    return [(lv, (" " if lv == CONT and status else "") + line.rstrip()) for lv, (_, line, _) in zip(levels, expanded)]
+    lines = [(lv, (" " if lv == CONT and status else "") + line.rstrip()) for lv, (_, line, _) in zip(levels, expanded)]
+    leads = [_dot(p.icons[n]) if 0 <= n < len(p.icons) else "" for _, _, n in expanded]
+    return lines, leads
 
 
 def _groups(s: Section) -> list[list[Part]]:
@@ -274,7 +282,7 @@ def _system_text(p: Part) -> Part:
     for i, (lv, cells) in enumerate(p.rows):
         levels = p.marks[i] if i < len(p.marks) else ()
         tones = p.colours[i] if i < len(p.colours) else ()
-        if cells[0] not in {"Disk I/O", "Net I/O", "Load", "UPS", "Tasks"}:
+        if cells[0] not in {"Disk I/O", "Net I/O", "Load", "UPS", "Tasks", "Speedtest"}:
             rows.append((lv, cells))
             marks.append(levels)
             colours.append(tones)
@@ -314,13 +322,17 @@ def text(s: Section) -> discord.Embed:
     room = (4096 - len(note) - 2) // max(1, len(groups))
     blocks = [note] if note else []
     for g in groups:
-        status = panel.SLOT[FINE] != panel.OK or any(_row_levels(p, i) for p in g for i in range(len(p.rows)))
+        status = panel.slot(FINE) != panel.OK or any(_row_levels(p, i) for p in g for i in range(len(p.rows))) \
+            or any(_dot(kind) for p in g for kind in p.icons)
         rows: list[tuple[int, str]] = []
+        leads: list[str] = []
         for p in g:
             lines = app_lines[id(p)] if id(p) in app_lines else _lines(p, status)
-            rows += [(FINE, "")] * bool(rows) + _text_rows(p, lines, status)
+            expanded, icons = _text_rows(p, lines, status)
+            leads += [""] * bool(rows) + icons
+            rows += [(FINE, "")] * bool(rows) + expanded
         head = f"**{g[0].heading}**\n" if g[0].heading else ""
-        blocks.append(head + table(rows, room - len(head)))
+        blocks.append(head + table(rows, room - len(head), leads))
     return _base(s, "\n".join(blocks))
 
 
@@ -335,38 +347,39 @@ def _fit(lines: list[str], limit: int) -> str:
 
 def mark(lv: int) -> str:
     """A dot for a problem, or for every row when the OK glyph is set to show (green_ok)."""
-    return f"{panel.glyph(lv)} " if lv > FINE or lv == MORE or panel.SLOT[FINE] != panel.OK else ""
+    return f"{panel.glyph(lv)} " if lv > FINE or lv == MORE or panel.slot(FINE) != panel.OK else ""
 
 
 def _state_icon(kind: str, lv: int = panel.WARNING) -> str:
     if not kind:
         return "  "
     if kind.startswith("dot") or kind == "warn":
-        return panel.SLOT[lv if kind == "warn" else int(kind[3:])]
+        return panel.slot(lv if kind == "warn" else int(kind[3:]))
     if kind == "run":
         return f"\x1b[32m{PLAY}\x1b[0m "
     return {"stop": STOP, "pause": PAUSE}[kind] + " "
 
 
-def _paint(text: str, lv: int) -> str:
+def _paint(text: str, lv: int, dot: bool = True) -> str:
     """Reserve the trailing status slot before clipping an aligned value."""
     text = clip(text, WIDTH)
     label, value = (re.findall(r"^(.*?:\s+|)(.*)$", text) or [("", text)])[0]
-    return f"{label}{_tint(value, lv)} {mark(lv).strip()}"
+    return label + _tint(value, lv) + (" " + mark(lv).strip() if dot else "")
 
 
 def _tint(text: str, lv: int) -> str:
     return f"{ANSI[lv]}{text}\x1b[0m"
 
 
-def _cell(name: str, items: list[tuple[str, int]], level: int = FINE) -> tuple[str, str]:
+def _cell(name: str, items: list[tuple[str, int]], level: int = FINE, lead: str = "") -> tuple[str, str]:
     """One value is prose; multiple aligned metrics use a bounded code block."""
     items = [(_plain(t).replace("`", "'"), max(lv, max(_ansi_levels(t), default=lv))) for t, lv in items]
     level = max(level, max(lv for _, lv in items))
     if len(items) == 1:
-        return clip(name, 256), _prose(_md(items[0][0]), level) + "\n\u00a0"
-    d = mark(level).strip()
-    texts = [_paint(t, lv) if lv > FINE else clip(t, WIDTH + 3) for t, lv in items]
+        return clip(f"{lead} {name}" if lead else name, 256), \
+            _prose(_md(items[0][0]), CONT if lead else level) + "\n\u00a0"
+    d = lead or mark(level).strip()
+    texts = [_paint(t, lv, not lead) if lv > FINE else clip(t, WIDTH + 3) for t, lv in items]
     fence = "```ansi\n" if any(lv > FINE for _, lv in items) else "```\n"
     return clip(f"{d} {name}" if d else name, 256), fence + _fit(texts, 1020 - len(fence)) + "\n```"
 
@@ -426,7 +439,8 @@ def rich(s: Section) -> discord.Embed:
                           marks[j] if j < len(marks) else lv if j == 1 else FINE)
                          for j, (h, v) in enumerate(zip(heads[1:], cells[1:]), 1) if v and v != "N/A"]
                 if items:
-                    inline.append((*_cell(cells[0], items, lv), True))
+                    lead = _dot(p.icons[n + 1]) if n + 1 < len(p.icons) else ""
+                    inline.append((*_cell(cells[0], items, lv, lead), True))
             if detailed:
                 lines.append(f"*{_md(_plain(cells[1]))}*" if lv == NOTE
                              else _prose(f"**{_md(cells[1])}**{GAP2}{_md(cells[0])}", lv))
@@ -448,7 +462,9 @@ def rich(s: Section) -> discord.Embed:
                 else re.sub(" {2,}", GAP2, GAP2.join(_md(c) for c in cells[1:] if c))
             label = f"**{_md(cells[0])}**" if heads else f"**{_md(cells[0])}:**" if rest and len(cells) == 2 \
                 else re.sub(" {2,}", GAP2, _md(cells[0]))
-            lines.append(_prose(f"{label}{GAP2}{rest}" if rest else label, lv))
+            lead = _dot(p.icons[n + p.heads]) if n + p.heads < len(p.icons) else ""
+            value = f"{label}{GAP2}{rest}" if rest else label
+            lines.append(f"{lead} {value}" if lead else _prose(value, lv))
         flat = [(clip(p.heading, 256), _fit(lines, 1024), False)] if p.heading else []
         complete = len(inline) == sum(lv != CONT for lv in levels)
         if complete and p.heading and options:  # a full-width heading starts this part on its own row
@@ -508,6 +524,11 @@ def footer(at: float | None, tz: tzinfo | None, update: bool = False) -> str:
                       *(["Update available"] if update else [])])
 
 
+def footer_spans(at: float | None, tz: tzinfo | None, update: bool) -> list[tuple[str, tuple[int, int, int]]]:
+    """The image footer on one line, with the update notice in green."""
+    return [(footer(at, tz).replace("\n", " | "), DIM), *([(" | Update available", GREEN)] if update else [])]
+
+
 def stamp(now: float, tz: tzinfo | None) -> str:
     when = datetime.fromtimestamp(now, tz).strftime("%a %b %d, %I:%M:%S %p %Z").replace(" 0", " ")
     return f"Updated {when}"
@@ -552,7 +573,10 @@ def title_width(title: str, label: str, head: ImageFont.FreeTypeFont, small: Ima
 def _image_cell(p: Part, lv: int, column: int, text: str,
                 font: ImageFont.FreeTypeFont) -> tuple[str, ImageFont.FreeTypeFont]:
     renamed = bool(p.trends) and column == 1 and text.startswith("*")
-    return (text[1:] if renamed else text), _italic(font) if renamed or lv in (MORE, NOTE) else font
+    if renamed or lv in (MORE, NOTE):
+        return (text[1:] if renamed else text), _italic(font)
+    labelled = (p.grid or bool(p.trends)) and column == 0 and len(p.rows[0][1]) > 1  # row labels, list ranks
+    return text, _face("bold", font.size) if labelled else font
 
 
 def part_right(p: Part, font: ImageFont.FreeTypeFont, columns: Sequence[float] = ()) -> float:
@@ -700,6 +724,9 @@ def _cap(p: Part) -> Part:
         return p
     blank = ("",) * (len(p.rows[0][1]) - 1)
     return p._replace(rows=[*p.rows[:MAX_ROWS - 1], (FINE, (f"...and {len(p.rows) - MAX_ROWS + 1} more", *blank))],
+                      marks=[*p.marks[:MAX_ROWS - 1], ()] if p.marks else (),
+                      colours=[*p.colours[:MAX_ROWS - 1], ()] if p.colours else (),
+                      icons=[*p.icons[:MAX_ROWS - 1], ""] if p.icons else (),
                       trends=[*p.trends[:MAX_ROWS - 1], None] if p.trends else ())
 
 
@@ -725,7 +752,12 @@ def _icon(d: ImageDraw.ImageDraw, kind: str, x: float, cy: float, *, muted: bool
     """A 14px state icon centred on (x, cy)."""
     def box(*xy: float) -> tuple[float, ...]:
         return tuple(v * K for v in xy)
-    if kind == "run":
+    if _dot(kind):
+        colour, _, state = kind[2:].partition("-")
+        ink = {"green": GREEN, "yellow": YELLOW, "red": RED, "blue": charts.BLUE}[colour]
+        d.ellipse(box(x - 7, cy - 7, x + 7, cy + 7), fill=ink if state == "on" else None,
+                  outline=ink, width=2 * K)
+    elif kind == "run":
         d.polygon([(px * K, py * K) for px, py in ((x - 5, cy - 7), (x - 5, cy + 7), (x + 7, cy))], fill=GREEN)
     elif kind == "pause":
         d.rectangle(box(x - 6, cy - 7, x - 2, cy + 7), fill=TEXT)
@@ -744,7 +776,16 @@ def _icon(d: ImageDraw.ImageDraw, kind: str, x: float, cy: float, *, muted: bool
 
 
 def _italic(font: ImageFont.FreeTypeFont) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(os.path.join(FONT_DIR, "NotoSans-Italic.ttf"), font.size)
+    return _face("italic", font.size)
+
+
+FACES = {"bold": os.path.join(FONT_DIR, "NotoSans-SemiBold.ttf"),
+         "italic": os.path.join(FONT_DIR, "NotoSans-Italic.ttf")}
+
+
+@functools.lru_cache(maxsize=16)
+def _face(style: str, size: float) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(FACES[style], size)
 
 
 def _rows(d: ImageDraw.ImageDraw, p: Part, y: int, font: ImageFont.FreeTypeFont,
@@ -792,6 +833,8 @@ def _rows(d: ImageDraw.ImageDraw, p: Part, y: int, font: ImageFont.FreeTypeFont,
             x += cw + _column_gap(p, c, font, gap)
         if i < len(p.icons) and p.icons[i]:
             _icon(d, p.icons[i], x0 - ICON_W / 2 - 4, cy, muted=p.block and p.icons[i] == "stop" and lv == FINE)
+        elif p.disk_icons and (bad := max(_row_levels(p, i), default=FINE)) > FINE:
+            _icon(d, f"dot{bad}", x0 - ICON_W / 2 - 4, cy)
         if lv > FINE and not p.icons and not table:
             d.ellipse(((dot - 26) * K, (cy - 7) * K, (dot - 12) * K, (cy + 7) * K), fill=(YELLOW, RED)[lv - 1])
         y += ROW_H

@@ -11,12 +11,90 @@ from pathlib import Path
 
 import pytest
 
+from shazzzbot.helper import config as helper_config
+from shazzzbot.helper import footprint as helper_footprint
+from shazzzbot.helper.platforms.unraid import Unraid
+
 ROOT = Path(__file__).resolve().parent.parent
+from tests.test_helper_support import archive_bytes, hook_bytes
 from tests.test_setup_launcher import launcher as helper_launch
 from tools import setup_files as files
 from tools import setup_helper
 from tools import setup_manage as management
 from tools import setup_transaction as transaction
+
+
+def test_helper_config_bytes_validate_without_preparing_runtime_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(helper_footprint, "MNT", tmp_path / "mnt")
+    monkeypatch.setattr(helper_footprint, "WORK", tmp_path / "work")
+    home = helper_footprint.MNT / "cache/appdata/shazzzbot-helper"
+    path = home / "config.json"
+    cfg = helper_config._parse_config(path, Unraid(), b'{"format": 1, "enabled": ["vms"]}')
+    assert cfg["enabled"] == ["vms"]
+    assert cfg["key_file"] == str(home / "api.key")
+    assert cfg["socket"] == str(helper_footprint.WORK / "socket/helper.sock")
+    with pytest.raises(ValueError, match="key_file must stay in the helper home"):
+        helper_config._parse_config(path, Unraid(), b'{"format": 1, "key_file": "/outside/api.key"}')
+    assert not list(tmp_path.iterdir())
+
+
+def test_saved_wizard_answers_never_save_or_restore_the_api_key(tmp_path):
+    app, out, backup = (tmp_path / name for name in ("app", "out", "backup"))
+    for folder in (app, out, backup):
+        folder.mkdir(mode=0o700)
+    env = out / ".env"
+    base = 'OTHER="keep # comment in value"\n'
+    private = base + 'export UNRAID_API_KEY = "fixture-private-value"\n'
+    files.write_safe(env, private.encode())
+    args = [str(backup), str(out), str(app), "bot", "compose-image"]
+    management.manage(["save-answers", *args])
+    saved = backup / "wizard-answers.json"
+    record = json.loads(saved.read_bytes())
+    assert record["files"][".env"] == base
+    assert env.read_text() == private
+    record["files"][".env"] = private
+    files.write_safe(saved, json.dumps(record).encode())
+    env.unlink()
+    management.manage(["restore-answers", *args])
+    assert env.read_text() == base
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(("mode", "is_vfat", "allowed"), [
+    (0o600, False, True), (0o700, False, False), (0o700, True, True),
+    (0o400, True, False), (0o640, True, False),
+])
+def test_api_env_checks_its_mode_before_staging(tmp_path, monkeypatch, mode, is_vfat, allowed):
+    env = tmp_path / ".env"
+    data = b"# preserved\nexport UNRAID_API_KEY=fixture-private-value\n"
+    files.write_safe(env, data)
+    env.chmod(mode)
+    monkeypatch.setattr(files, "vfat", lambda fd: is_vfat)
+    if allowed:
+        assert files.private_env(env, os.getuid()) == data
+    else:
+        with pytest.raises(ValueError, match="mode 0600") as caught:
+            files.private_env(env, os.getuid())
+        assert "fixture-private-value" not in str(caught.value)
+
+
+@pytest.mark.parametrize(("contains_key", "is_vfat", "expected"), [
+    (True, True, 0o700), (True, False, 0o600), (False, False, 0o700),
+])
+def test_restoring_env_keeps_only_allowed_api_key_modes(tree, monkeypatch, contains_key, is_vfat, expected):
+    app, helper, backups = tree
+    env = app / ".env"
+    data = b"UNRAID_API_KEY=fixture-private-value\n" if contains_key else b"OTHER=existing\n"
+    files.write_safe(env, data)
+    env.chmod(0o700)
+    original = env.stat()
+    monkeypatch.setattr(transaction, "vfat", lambda fd: is_vfat)
+    folder = transaction.snapshot(app, helper, backups, 2)
+    transaction.replace(folder, "app", ".env", b"OTHER=replacement\n")
+    transaction.restore_snapshot(folder, app, helper)
+    restored = env.stat()
+    assert env.read_bytes() == data and stat.S_IMODE(restored.st_mode) == expected
+    assert (restored.st_uid, restored.st_gid) == (original.st_uid, original.st_gid)
 
 
 @pytest.fixture
@@ -27,11 +105,14 @@ def rollback_home(tree, tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir(mode=0o700)
     monkeypatch.setattr(footprint, "WORK", work)
-    old = b"verified previous archive"
+    old = archive_bytes()
     files.write_safe(home / "helper.pyz", old)
     policy = {"format": 1, "artifact": str(home / "helper.pyz"), "config": str(home / "config.json"),
               "sha256": hashlib.sha256(old).hexdigest()}
     files.write_safe(home / "policy.json", json.dumps(policy).encode())
+    hook = tmp_path / "flash-hook"
+    files.write_safe(hook, hook_bytes(home, hook, b"config", [hashlib.sha256(old).hexdigest()]))
+    monkeypatch.setattr(footprint, "HOOK", hook)
     info = home.stat()
     return home, work / "rollback.pyz", [info.st_dev, info.st_ino], old
 
@@ -80,7 +161,7 @@ def test_no_valid_rollback_archive_never_creates_a_stage_or_changes_previous(rol
 
 @pytest.mark.parametrize("bad", [[], {}, {"extra": True}, {"sha256": "bad"}, {"previous_sha256": 1},
                                 {"format": 1, "artifact": "/outside/helper.pyz"}, {"config": "/outside/config.json"}])
-def test_rollback_selection_refuses_untrusted_or_foreign_policies(rollback_home, bad):
+def test_rollback_selection_never_takes_its_authority_from_policy_mirrors(rollback_home, bad):
     home, stage, expected, _ = rollback_home
     policy = json.loads((home / "policy.json").read_bytes())
     if isinstance(bad, dict) and bad:
@@ -88,12 +169,16 @@ def test_rollback_selection_refuses_untrusted_or_foreign_policies(rollback_home,
     else:
         policy = {"format": 1, **bad} if isinstance(bad, dict) else bad
     files.write_safe(home / "policy.json", json.dumps(policy).encode())
-    with pytest.raises(ValueError, match="must be an object with a format" if bad == [] else "rollback policy"):
+    expected_hash = hashlib.sha256((home / "helper.pyz").read_bytes()).hexdigest()
+    assert files.select_pinned_helper(home, stage, expected) == expected_hash
+    stage.unlink()
+    files.write_safe(home / "helper.pyz", archive_bytes(version="999.0.0"))
+    with pytest.raises(ValueError, match="no pinned helper archive"):
         files.select_pinned_helper(home, stage, expected)
     assert not stage.exists()
 
 
-def test_rollback_selection_honours_the_previous_policy_pin(rollback_home):
+def test_rollback_selection_uses_flash_pins_despite_a_different_primary_policy_pin(rollback_home):
     home, stage, expected, old = rollback_home
     policy = json.loads((home / "policy.json").read_bytes())
     policy["previous_sha256"], policy["sha256"] = policy["sha256"], "f" * 64
@@ -127,12 +212,11 @@ def test_rollback_selection_keeps_the_validated_home_fd_during_parent_swap(rollb
     actual_read = files.read_at
 
     def swap(fd, name, *args, **kwargs):
-        data = actual_read(fd, name, *args, **kwargs)
-        if name == "policy.json":
+        if name == "helper.pyz" and not moved.exists():
             home.rename(moved)
             home.mkdir(mode=0o700)
             files.write_safe(home / "helper.pyz", b"foreign")
-        return data
+        return actual_read(fd, name, *args, **kwargs)
 
     monkeypatch.setattr(files, "read_at", swap)
     assert files.select_pinned_helper(home, stage, expected) == hashlib.sha256(old).hexdigest()
@@ -275,20 +359,38 @@ def process_start(pid):
     return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
 
 
-def test_helper_pid_identity_and_drain_timeout_are_verified(tree, tmp_path, capsys):
+def test_helper_pid_identity_and_drain_timeout_are_verified(tree, tmp_path, capsys, monkeypatch):
+    from shazzzbot.helper import footprint
+
     if os.geteuid() != 0:
         pytest.skip("the helper runs as root")
     _, helper, _ = tree
     binary = helper / "helper.pyz"
-    binary.write_text("import time\nprint('ready', flush=True)\ntime.sleep(60)\n")
+    data = archive_bytes(main="import time\nprint('ready', flush=True)\ntime.sleep(60)\n")
+    files.write_safe(binary, data)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     config = helper / "config.json"
     config.write_text(json.dumps({"format": 1, "socket": str(runtime / "helper.sock"), "action_timeout": 900}))
     config.chmod(0o600)
-    child = subprocess.Popen([sys.executable, str(binary)], stdout=subprocess.PIPE)
+    hook = tmp_path / "flash-hook"
+    body = hook_bytes(helper, hook, config.read_bytes(), [hashlib.sha256(data).hexdigest()])
+    files.write_safe(hook, body)
+    monkeypatch.setattr(footprint, "HOOK", hook)
+    files.write_safe(helper / ".identity.json", json.dumps({
+        "format": 1, "install_id": "a" * 32, "hook": str(hook),
+        "hook_sha256": hashlib.sha256(body).hexdigest(), "active": True,
+    }).encode())
+    executable = runtime / "helper.pyz"
+    files.write_safe(executable, data)
+    with files.opened(executable) as fd:
+        child = subprocess.Popen([sys.executable, "-I", "-B", f"/proc/self/fd/{fd}", "--config", str(config)],
+                                 stdout=subprocess.PIPE, pass_fds=(fd,), close_fds=True)
     try:
-        assert child.stdout is not None and select.select([child.stdout], [], [], 5)[0]
+        assert child.stdout is not None
+        poller = select.poll()
+        poller.register(child.stdout, select.POLLIN)
+        assert poller.poll(5000)
         assert child.stdout.readline() == b"ready\n"
         pidfile = runtime / "helper.pid"
         item = {"pid": child.pid, "start": process_start(child.pid), "path": str(binary), "action_timeout": 7200}
@@ -331,8 +433,10 @@ def test_hook_executes_only_a_pinned_home_descriptor_with_a_clean_environment(tm
     assert calls[0][1][3].startswith("/proc/self/fd/")
     assert calls[0][1][4:] == ["--config", str(home / "config.json")]
     assert set(calls[0][2]) == {"PATH", "LANG", "HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
-                               "XDG_DATA_HOME", "SHAZZZBOT_HELPER_ARCHIVE_FD"}
-    assert calls[0][3] == b"verified archive"
+                               "XDG_DATA_HOME", "SHAZZZBOT_HELPER_ARCHIVE_FD", "SHAZZZBOT_HELPER_CONFIG_SHA256"}
+    config_hash = hashlib.sha256((home / "config.json").read_bytes()).hexdigest()
+    assert calls[0][2]["SHAZZZBOT_HELPER_CONFIG_SHA256"] == config_hash
+    assert calls[0][3] == (home / "helper.pyz").read_bytes()
     (home / "helper.pyz").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="no verified helper archive"):
         helper_launch.launch(home, hook)
@@ -595,3 +699,63 @@ def test_fd_operations_recheck_the_root_fd_and_refuse_leaf_links(tree):
         app.chmod(0o777)
         with pytest.raises(ValueError, match="untrusted"):
             files.write_at(fd, "never", b"never")
+
+
+def test_vfat_reads_the_filesystem_type_of_the_descriptors_own_mount(tmp_path, monkeypatch):
+    from shazzzbot.helper import footprint
+
+    mountinfo = tmp_path / "mountinfo"
+    monkeypatch.setattr(footprint, "MOUNTINFO", mountinfo)
+    monkeypatch.setattr(footprint, "_mount_id", lambda fd: 42)
+    for text, expected in (("41 1 8:1 / /boot rw - vfat /dev/sda1 rw\n42 1 8:2 / / rw - ext4 /dev/sda2 rw\n", False),
+                           ("42 1 8:1 / /boot rw shared:1 - vfat /dev/sda1 rw\n", True),
+                           ("42 1 8:1 / /boot rw\n", False), ("41 1 8:1 / /boot rw - vfat /dev/sda1 rw\n", False)):
+        mountinfo.write_text(text)
+        assert files.vfat(0) is expected
+
+
+def test_a_relay_env_never_carries_the_unraid_api_key(tmp_path):
+    env = tmp_path / ".env"
+    env.write_bytes(b"UNRAID_API_KEY=abcdef123\n")
+    env.chmod(0o600)
+    with pytest.raises(ValueError, match="only for bot installs"):
+        files.private_env(env, os.getuid(), relay=True)
+    assert files.private_env(env, os.getuid()) == b"UNRAID_API_KEY=abcdef123\n"
+    env.write_bytes(b"OTHER=1\n")
+    assert files.private_env(env, os.getuid(), relay=True) == b"OTHER=1\n"
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_array_appdata_ancestors_require_a_verified_mounted_disk(tmp_path, monkeypatch, mounted):
+    from tests.test_helper_support import directory_mount_id
+
+    mnt = tmp_path / "mnt"
+    disk = mnt / "disk9"
+    app = disk / "appdata" / "bot"
+    app.mkdir(mode=0o700, parents=True)
+    path = app / ".env"
+    path.write_bytes(b"fixture config")
+    path.chmod(0o600)
+    disk.chmod(0o775)
+    mountinfo = tmp_path / "mountinfo"
+    major, minor = os.major(disk.stat().st_dev), os.minor(disk.stat().st_dev)
+    row = f"{directory_mount_id(disk)} 0 {major}:{minor} / /mnt/disk9 rw - xfs /dev/test rw\n"
+    mountinfo.write_text(row if mounted else "")
+    monkeypatch.setattr(helper_footprint, "MNT", Path("/mnt"))
+    monkeypatch.setattr(helper_footprint, "MOUNTINFO", mountinfo)
+
+    open_path = os.open
+
+    def open_under_fixture(name, flags, *args, **kwargs):
+        if name == "mnt" and kwargs.get("dir_fd") is not None:
+            return open_path(mnt, flags, *args)
+        return open_path(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(files.os, "open", open_under_fixture)
+    logical = Path("/mnt/disk9/appdata/bot/.env")
+    if mounted:
+        assert files.read_safe(logical, private=True) == b"fixture config"
+    else:
+        with pytest.raises(ValueError, match=r"^array appdata disk is not mounted$"):
+            files.read_safe(logical, private=True)
+    assert path.read_bytes() == b"fixture config"

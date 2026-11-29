@@ -12,7 +12,7 @@ END = "2026-01-01T00:12:00Z"
 
 
 def run(git=False, state="success", **changes):
-    row = ({"status": "completed", "conclusion": state, "name": "Tests", "run_number": 12,
+    row = ({"status": "completed", "conclusion": state, "name": "Tests", "run_number": 12, "workflow_id": 7,
             "run_started_at": START, "created_at": START, "updated_at": END} if git else
            {"status": state, "workflow_id": "tests.yaml", "index_in_repo": 12,
             "started": START, "created": START, "stopped": END})
@@ -23,7 +23,8 @@ def run(git=False, state="success", **changes):
 @pytest.mark.parametrize("git", [False, True])
 def test_recent_runs_use_one_small_cached_fetch_for_ci_and_runs(git, monkeypatch):
     monkeypatch.setenv("TEST_FORGE_TOKEN", TOKEN)
-    rows = [run(git, "failure"), run(git, "success", **({"run_started_at": END} if git else {"started": END}))]
+    rows = [run(git, "failure"),
+            run(git, "success", **({"run_started_at": END} if git else {"started": END, "index_in_repo": 13}))]
     session = api(Response({"total_count": 50 if git else 2, "workflow_runs": rows})).session
     settings = forges.Settings("github" if git else "forgejo", "https://forge.example", "TEST_FORGE_TOKEN",
                                ("owner/repo",), ("ci", "runs"))
@@ -52,7 +53,7 @@ def test_recent_runs_use_one_small_cached_fetch_for_ci_and_runs(git, monkeypatch
 
 @pytest.mark.parametrize("git", [False, True])
 def test_empty_and_running_runs_keep_a_real_start_and_no_finished_time(git):
-    client = github.Client() if git else forgejo.Client()
+    client = github.Client() if git else forgejo.Client(1)
     empty = asyncio.run(client.runs(api(Response({"total_count": 0, "workflow_runs": []})), "o/r"))
     assert empty[0].values == ("no runs",)
     data = run(git, "in_progress" if git else "running")
@@ -67,7 +68,8 @@ def test_empty_and_running_runs_keep_a_real_start_and_no_finished_time(git):
 
 
 @pytest.mark.parametrize("git", [False, True])
-@pytest.mark.parametrize("bad", ["start", "stop", "name", "number", "state", "backwards", "total", "empty", "many"])
+@pytest.mark.parametrize("bad", ["start", "stop", "name", "number", "state", "backwards", "total", "empty", "many",
+                                 "workflow"])
 def test_bad_run_fields_fail_closed(git, bad):
     row = run(git)
     if bad == "start":
@@ -80,11 +82,13 @@ def test_bad_run_fields_fail_closed(git, bad):
         row["run_number" if git else "index_in_repo"] = 0
     elif bad == "state":
         row["status"] = "bad"
+    elif bad == "workflow":
+        row["workflow_id"] = "7" if git else "x" * 256
     elif bad == "backwards":
         row["started" if not git else "run_started_at"] = "2026-01-02T00:00:00Z"
     rows = [] if bad == "empty" else [row] * (6 if bad == "many" else 1)
     total = 0 if bad == "total" else max(1, len(rows))
-    client = github.Client() if git else forgejo.Client()
+    client = github.Client() if git else forgejo.Client(1)
     with pytest.raises(forge.Problem):
         asyncio.run(client.runs(api(Response({"total_count": total, "workflow_runs": rows})), "o/r"))
 
@@ -102,7 +106,7 @@ def test_recent_runs_merge_repositories_by_start_time_and_keep_five(monkeypatch)
     section = monitor.section(AT + 100)
     rows = [(level, cells) for level, cells in section.parts[0].rows[1:] if level != panel.MORE]
     assert section.parts[0].rows[-1] == (panel.MORE, ("5 additional runs not visible", "", "", "", ""))
-    assert [cells[0] for _, cells in rows] == ["o/two", "o/one", "o/two", "o/one", "o/two"]
+    assert [cells[0] for _, cells in rows] == ["two", "one", "two", "one", "two"]
     assert [cells[1] for _, cells in rows] == ["Tests #4", "Tests #4", "Tests #3", "Tests #3", "Tests #2"]
 
 
@@ -151,14 +155,17 @@ def test_failed_repository_reads_stay_in_alerts_without_exceeding_five_recent_ru
     assert "timeout" in str(view.rich(section).to_dict())
 
 
-def ascending_api(total, *, same_start=False, zero_times=False):
+def ascending_api(total, *, same_start=False, zero_times=False, newest_first=False, shift=0):
     from datetime import UTC, datetime, timedelta
 
     client = api()
     def page(_url, *, params, **_kwargs):
         first = (params["page"] - 1) * params["limit"] + 1
         rows = []
-        for number in range(first, min(total + 1, first + params["limit"])):
+        numbers = range(first, min(total + 1, first + params["limit"]))
+        if newest_first:
+            numbers = [total + 1 - n + (shift if params["page"] > 1 else 0) for n in numbers]
+        for number in numbers:
             start = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=0 if same_start else number)
             rows.append(run(state="cancelled" if zero_times else "success", index_in_repo=number,
                             created=start.isoformat(),
@@ -175,12 +182,26 @@ def ascending_api(total, *, same_start=False, zero_times=False):
                                         (999999999, [1, 200000000, 199999999])])
 def test_forgejo_reads_only_the_tail_pages_and_returns_the_newest_five(total, pages):
     client = ascending_api(total)
-    entries = asyncio.run(forgejo.Client().runs(client, "owner/repo"))
+    entries = asyncio.run(forgejo.Client(1).runs(client, "owner/repo"))
     assert [int(entry.values[0].rsplit("#", 1)[1]) for entry in entries] == list(range(total, total - 5, -1))
     assert [call.kwargs["params"] for call in client.session.get.call_args_list] == [
         {"page": page, "limit": 5} for page in pages]
     assert all(call.args[0].endswith("/repos/owner/repo/actions/runs") for call in client.session.get.call_args_list)
     assert len(entries) == 5 and entries[0].at >= entries[-1].at
+
+
+@pytest.mark.parametrize("total,pages", [(6, [1, 2]), (10, [1, 2]), (11, [1, 3, 2]), (15, [1, 3])])
+def test_forgejo_newest_first_lists_still_return_the_newest_five(total, pages):
+    client = ascending_api(total, newest_first=True)
+    entries = asyncio.run(forgejo.Client(1).runs(client, "owner/repo"))
+    assert [int(entry.values[0].rsplit("#", 1)[1]) for entry in entries] == list(range(total, total - 5, -1))
+    assert [call.kwargs["params"]["page"] for call in client.session.get.call_args_list] == pages
+
+
+def test_forgejo_rows_repeated_across_shifted_pages_are_kept_once():
+    client = ascending_api(8, newest_first=True, shift=4)
+    entries = asyncio.run(forgejo.Client(1).runs(client, "owner/repo"))
+    assert [int(entry.values[0].rsplit("#", 1)[1]) for entry in entries] == [8, 7, 6, 5, 4]
 
 
 def test_forgejo_latest_ci_and_recent_runs_share_the_cached_tail_fetches(monkeypatch):
@@ -220,21 +241,21 @@ def test_every_forgejo_tail_page_keeps_the_row_and_total_validation(page, bad):
         return Response(body)
     client.session.get.side_effect = corrupt
     with pytest.raises(forge.Problem, match="invalid data"):
-        asyncio.run(forgejo.Client().runs(client, "owner/repo"))
+        asyncio.run(forgejo.Client(1).runs(client, "owner/repo"))
 
 
 @pytest.mark.parametrize("stopped", [None, "1969-12-31T16:00:00-08:00", "1969-12-31T23:59:59Z"])
 @pytest.mark.parametrize("started", [START, None, "1969-12-31T16:00:00-08:00"])
 def test_forgejo_never_started_and_cancelled_runs_keep_created_time_and_unknown_duration(started, stopped):
     row = run(state="cancelled", started=started, stopped=stopped)
-    entry = asyncio.run(forgejo.Client().runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))[0]
+    entry = asyncio.run(forgejo.Client(1).runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))[0]
     assert entry.at == forge.stamp(START) and entry.finished is None
     assert entry.values == ("tests.yaml #12", "cancelled")
 
 
 def test_worst_case_tail_pagination_handles_zero_dates_and_equal_created_times():
     client = ascending_api(74, same_start=True, zero_times=True)
-    entries = asyncio.run(forgejo.Client().runs(client, "owner/repo"))
+    entries = asyncio.run(forgejo.Client(1).runs(client, "owner/repo"))
     assert [entry.values[0] for entry in entries] == [f"tests.yaml #{n}" for n in range(74, 69, -1)]
     assert all(entry.at == forge.stamp(START) and entry.finished is None for entry in entries)
     assert client.session.get.call_count == 3
@@ -248,7 +269,7 @@ def test_worst_case_tail_pagination_handles_zero_dates_and_equal_created_times()
 def test_forgejo_malformed_end_timestamps_still_fail_closed(stopped):
     row = run(stopped=stopped)
     with pytest.raises(forge.Problem, match="invalid data"):
-        asyncio.run(forgejo.Client().runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))
+        asyncio.run(forgejo.Client(1).runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))
 
 
 @pytest.mark.parametrize("updated", [None, "1969-12-31T16:00:00-08:00"])
@@ -272,7 +293,7 @@ def test_epoch_zero_ends_show_unknown_completed_durations_in_every_view_but_keep
                                                                                               state, duration):
     monkeypatch.setenv("TEST_FORGE_TOKEN", TOKEN)
     row = run(state=state, started="1969-12-31T16:00:00-08:00", stopped="1969-12-31T16:00:00-08:00")
-    entries = asyncio.run(forgejo.Client().runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))
+    entries = asyncio.run(forgejo.Client(1).runs(api(Response({"total_count": 1, "workflow_runs": [row]})), "o/r"))
     start = forge.stamp(START)
     assert start is not None
     cfg = forges.Settings("forgejo", "https://forge.example", "TEST_FORGE_TOKEN", ("o/r",), ("runs",))
@@ -311,7 +332,7 @@ def test_runs_ignore_repository_pins_and_filter_before_the_run_limit(monkeypatch
     for part in section.parts:
         visible = [cells for level, cells in part.rows[1:] if level != panel.MORE]
         assert [cells[1] for cells in visible] == ["Newest #3", "Next #2"]
-        assert [cells[0] for cells in visible] == ["o/new", "o/new"]
+        assert [cells[0] for cells in visible] == ["new", "new"]
         summary = "1 additional run not visible" if filtered else "2 additional runs not visible"
         assert part.rows[-1] == (panel.MORE, (summary, "", "", "", ""))
     assert section.issues == [(panel.WARNING, "Forgejo Recent runs: o/hidden could not read (timeout)")]
@@ -432,3 +453,15 @@ def test_long_workflow_alerts_preserve_each_identity_and_run_number(active_runs_
         embed = getattr(view, mode)(section)
         output = (embed.description or "") + " " + " ".join(field.name + " " + field.value for field in embed.fields)
     assert "999999999" in output and "1000000000" in output
+
+
+@pytest.mark.parametrize(("git", "ids", "expected"), [
+    (True, (7, 8), ["7", "8"]),
+    (False, ("ci.yaml", "ci(1).yaml"), ["ci.yaml", "ci(1).yaml"]),
+])
+def test_runs_keep_the_raw_workflow_id_for_alert_grouping(git, ids, expected):
+    rows = [run(git, **{"workflow_id": wid, ("run_number" if git else "index_in_repo"): n})
+            for n, wid in enumerate(ids, 1)]
+    client = github.Client() if git else forgejo.Client(1)
+    entries = asyncio.run(client.runs(api(Response({"total_count": 2, "workflow_runs": rows})), "o/r"))
+    assert sorted(entry.workflow for entry in entries) == sorted(expected)

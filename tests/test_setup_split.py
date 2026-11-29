@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from tests import setup_shkit as harness
 from tests import test_setup_helper_install as installation
-from tests import test_setup_sh as harness
 
 env = harness.env
 install = installation.install
 
-MODULES = ("setup_session.sh", "setup_detect.sh", "setup_configure.sh", "setup_deploy.sh")
+MODULES = ("setup_api.sh", "setup_session.sh", "setup_detect.sh", "setup_configure.sh", "setup_deploy.sh",
+           "setup_compose_recovery.sh", "setup_helper_recovery.sh", "setup_legacy_app.sh")
 
 
 def invoke(script, env, cwd, *args):

@@ -6,7 +6,7 @@ import pytest
 
 from shazzzbot import boards, prep
 from shazzzbot import bot as B
-from tests.test_bot import channel, edited, make_bot, stub_render, wire
+from tests.botkit import channel, edited, make_bot, stub_render, wire
 
 BOUNDARY = 1_800_000_000.0  # a multiple of 60 and of TICK
 
@@ -205,3 +205,12 @@ def test_preparation_skips_busy_board_without_changing_its_snapshot(tmp_path, cl
     assert busy.snapshot is old and result.snapshot is fresh
     assert drawn == ([] if all_busy else [child])
     assert bool(result.files) == (not all_busy)
+
+
+def test_a_render_that_is_no_longer_current_is_not_prepared(tmp_path, clock, monkeypatch):
+    now, sleeps = clock
+    b = make_bot(tmp_path, timezone="UTC")
+    msg = posted(b, now)
+    monkeypatch.setattr(prep.panelwork, "render_current", lambda bot, snapshot: False)
+    assert asyncio.run(prep.ahead(b)) is None
+    assert msg.seen["collect"] == (BOUNDARY - 4, BOUNDARY) and "sent" not in msg.seen and sleeps == []

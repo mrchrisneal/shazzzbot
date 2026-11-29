@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -9,11 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from . import constants as C
-from . import footprint, formats, security
+from . import footprint, formats, hooktrust, security
 from .platforms.base import Platform
 
+API_PROFILE = frozenset({"parity", "vm", "tasks", "telemetry", "ups_shutdown", "vms"})
 
-def load_config(path: Path, platform: Platform) -> tuple[dict[str, Any], bytes]:
+
+def load_config(path: Path, platform: Platform, expected: str | None = None,
+                *, checking: bool = False, generation: str | None = None,
+                provisional: str | None = None, committed_hook: str | None = None) -> tuple[dict[str, Any], bytes]:
     if os.geteuid() != 0:
         raise ValueError("helper must run as root")
     path = Path(os.path.abspath(str(path)))
@@ -21,12 +26,61 @@ def load_config(path: Path, platform: Platform) -> tuple[dict[str, Any], bytes]:
         raise ValueError("helper config must be H/config.json")
     root = footprint.resolve_home(path.parent)
     with footprint.open_home(root) as fd:
-        return _load_config(root / "config.json", platform, fd)
+        return _load_config(root / "config.json", platform, fd, expected, checking=checking, generation=generation,
+                            provisional=provisional, committed_hook=committed_hook)
 
 
-def _load_config(path: Path, platform: Platform, fd: int) -> tuple[dict[str, Any], bytes]:
-    raw = formats.load(json.loads(footprint.read_at(fd, "config.json")), "helper config", 1)
-    cfg: dict[str, Any] = {"format": 1, "key_file": str(path.parent / "api.key"),
+def _load_config(path: Path, platform: Platform, fd: int, expected: str | None,
+                 *, checking: bool = False, generation: str | None = None,
+                 provisional: str | None = None, committed_hook: str | None = None) -> tuple[dict[str, Any], bytes]:
+    owner = footprint.identity(fd)
+    descriptor = None
+    if generation is not None:
+        from . import generations
+
+        trust = footprint.read_hook_trust(owner, path.parent)
+        if checking or not owner["active"] or trust["TRUST_FORMAT"] != 2:
+            raise ValueError("invalid helper generation startup")
+        pending = hooktrust.generation_pending(
+            fd, provisional, selector=None if trust["PENDING"] else trust.get(hooktrust.RECOVERY_FIELD))
+        if trust["PENDING"] != pending:
+            raise ValueError("helper generation recovery is pending")
+        descriptor = trust["ACTIVE"]
+        if descriptor["id"] != generation:
+            raise ValueError("invalid helper generation startup")
+        _, data = generations.select(fd, descriptor)
+    else:
+        data = footprint.read_at(fd, "config.json")
+    digest = hashlib.sha256(data).hexdigest()
+    if (not checking or expected is not None) and hooktrust.trust_digest(expected) != digest:
+        raise ValueError("helper config does not match its flash pin")
+    info = os.fstat(fd)
+    cfg = _parse_config(path, platform, data)
+    cfg["_config_sha256"] = digest
+    cfg["_home_inode"] = [info.st_dev, info.st_ino]
+    cfg["_install_id"] = owner["install_id"]
+    if descriptor is not None:
+        cfg["_generation"] = descriptor
+        if provisional is not None:
+            cfg["_provisional"] = hooktrust.trust_digest(provisional)
+            cfg["_commit_hook_sha256"] = hooktrust.trust_digest(committed_hook)
+            if cfg["_commit_hook_sha256"] == owner["hook_sha256"]:
+                raise ValueError("provisional helper selector is already the commit selector")
+    key = footprint.read_at(fd, "api.key", 4096).strip()
+    if re.fullmatch(rb"[A-Za-z0-9_-]{32,}", key) is None:
+        raise ValueError("invalid key; use openssl rand -hex 16")
+    footprint.ensure_socket(cfg["socket_gid"])
+    if provisional is None:
+        footprint.guard(cfg, active=False)
+    else:
+        footprint.guard(cfg, active=False, readiness=True)
+    asyncio.run(platform.ensure_safe(cfg["accept_flash_share"]))
+    return cfg, key
+
+
+def _parse_config(path: Path, platform: Platform, data: bytes) -> dict[str, Any]:
+    raw = formats.load(json.loads(data), "helper config", 1)
+    cfg: dict[str, Any] = {"format": 1, "profile": "full", "key_file": str(path.parent / "api.key"),
                            "socket": str(footprint.WORK / "socket/helper.sock"), "socket_uid": 0, "socket_gid": 10001,
                            "peer_uids": [], "enabled": [], "scripts": {}, "script_binaries": [], "userscript_allow": [],
                            "read_timeout": 5, "action_timeout": 300, "output_bytes": 65536,
@@ -37,10 +91,9 @@ def _load_config(path: Path, platform: Platform, fd: int) -> tuple[dict[str, Any
     if set(raw) - set(cfg):
         raise ValueError("unknown config setting")
     cfg.update(raw)
+    if cfg["profile"] not in ("full", "api"):
+        raise ValueError("invalid helper profile")
     cfg["_config"] = str(path)
-    info = os.fstat(fd)
-    cfg["_home_inode"] = [info.st_dev, info.st_ino]
-    cfg["_install_id"] = footprint.identity(fd)["install_id"]
     if type(cfg["accept_flash_share"]) is not bool or not isinstance(cfg["installation_policy"], str):
         raise TypeError("invalid installation policy setting")
     for name in ("socket_uid", "socket_gid", "output_bytes", "log_bytes", "read_timeout", "action_timeout",
@@ -58,6 +111,12 @@ def _load_config(path: Path, platform: Platform, fd: int) -> tuple[dict[str, Any
         raise ValueError("invalid peer uid")
     if not all(isinstance(v, str) and (v in platform.operations or v in platform.readonly) for v in cfg["enabled"]):
         raise ValueError("invalid enabled family")
+    if cfg["profile"] == "api":
+        for family in cfg["enabled"]:
+            if family not in API_PROFILE:
+                raise ValueError(f"family not allowed in api profile: {family}")
+        if any(cfg[name] for name in ("scripts", "script_binaries", "userscript_allow")):
+            raise ValueError("script settings not allowed in api profile")
     if not all(isinstance(v, str) and v.strip("*?") for v in cfg["userscript_allow"]):
         raise ValueError("invalid User Scripts allow glob")
     for name in ("key_file", "socket", "log_file"):
@@ -91,10 +150,4 @@ def _load_config(path: Path, platform: Platform, fd: int) -> tuple[dict[str, Any
     for name, argv in cfg["scripts"].items():
         security.target_name(name)
         security.checked_argv(argv, cfg["script_binaries"])
-    key = footprint.read_at(fd, "api.key", 4096).strip()
-    if re.fullmatch(rb"[A-Za-z0-9_-]{32,}", key) is None:
-        raise ValueError("invalid key; use openssl rand -hex 16")
-    footprint.ensure_socket(cfg["socket_gid"])
-    footprint.guard(cfg, active=False)
-    asyncio.run(platform.ensure_safe(cfg["accept_flash_share"]))
-    return cfg, key
+    return cfg

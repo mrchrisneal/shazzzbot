@@ -5,7 +5,6 @@ re-runs the config loader on the merged file before anything is written.
 """
 import asyncio
 import base64
-import binascii
 import getpass
 import hashlib
 import hmac
@@ -25,7 +24,7 @@ from typing import Any
 
 from aiohttp import web
 
-from . import config, previewactivity, previewcfg, previewdata, previewlog, schemaview
+from . import config, configstate, previewactivity, previewcfg, previewdata, previewlog, schemaview
 from .helper import formats
 
 log = logging.getLogger("shazzzbot")
@@ -34,6 +33,8 @@ PAGE = ROOT / "docs" / "demo"
 SOURCES = PAGE / "sources.json"
 N, R, P = 2**14, 8, 1
 MAX_BODY = 65536
+AUTH_PENDING, AUTH_CLIENTS = 4, 1024
+AUTH_FAILS, AUTH_WINDOW = 5, 60.0
 HEADER = "X-Shazzzbot-Preview"
 REALM = 'Basic realm="shazzzbot preview", charset="UTF-8"'
 CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; "
@@ -124,26 +125,70 @@ class Auth:
         self.user, self.stored = user, stored
         self.good: set[str] = set()
         self.lock = asyncio.Lock()
+        self.pending = 0
+        self.failures: dict[str, tuple[int, float]] = {}
 
-    async def ok(self, header: str) -> bool:
-        digest = hashlib.sha256(header.encode()).hexdigest()
+    def _failures(self, address: str, now: float) -> tuple[int, float]:
+        count, end = self.failures.get(address, (0, now + AUTH_WINDOW))
+        if now >= end:
+            self.failures.pop(address, None)
+            return 0, now + AUTH_WINDOW
+        return count, end
+
+    def _check_limit(self, address: str) -> None:
+        count, end = self._failures(address, time.monotonic())
+        if count >= AUTH_FAILS:
+            retry = max(1, int(end - time.monotonic() + 1))
+            raise web.HTTPTooManyRequests(text="too many login attempts", headers={"Retry-After": str(retry)})
+
+    def _failed(self, address: str) -> None:
+        count, end = self._failures(address, time.monotonic())
+        if address not in self.failures and len(self.failures) >= AUTH_CLIENTS:
+            del self.failures[next(iter(self.failures))]
+        self.failures[address] = count + 1, end
+
+    async def _attempt(self, address: str, digest: str, user: str, password: str) -> bool:
+        try:
+            async with self.lock:
+                self._check_limit(address)
+                if digest in self.good:
+                    return True
+                good = await asyncio.to_thread(verify, password, self.stored)
+                if hmac.compare_digest(user.encode(), self.user.encode()) and good:
+                    self.failures.pop(address, None)
+                    self.good = {digest} if len(self.good) >= 8 else self.good | {digest}
+                    return True
+                self._failed(address)
+                await asyncio.sleep(0.5)
+                return False
+        finally:
+            self.pending -= 1
+
+    async def ok(self, header: str, address: str = "") -> bool:
+        if not header:
+            return False
+        digest = hashlib.sha256(header.encode("utf-8", "surrogatepass")).hexdigest()
         if any(hmac.compare_digest(digest, g) for g in self.good):
             return True
+        self._check_limit(address)
         kind, _, blob = header.partition(" ")
         try:
             user, sep, password = base64.b64decode(blob, validate=True).decode().partition(":")
-        except (binascii.Error, UnicodeDecodeError):
+        except ValueError:
+            self._failed(address)
             return False
         if kind.lower() != "basic" or not sep:
+            self._failed(address)
             return False
-        async with self.lock:  # one scrypt at a time bounds what guessing can cost the host
-            good = await asyncio.to_thread(verify, password, self.stored)
-            good = hmac.compare_digest(user.encode(), self.user.encode()) and good
-            if not good:
-                await asyncio.sleep(0.5)
-        if good:
-            self.good = {digest} if len(self.good) >= 8 else self.good | {digest}
-        return good
+        if self.pending >= AUTH_PENDING:
+            raise web.HTTPTooManyRequests(text="login queue is full", headers={"Retry-After": "1"})
+        self.pending += 1
+        work = asyncio.create_task(self._attempt(address, digest, user, password))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            work.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+            raise
 
 
 def sources() -> set[str]:
@@ -164,13 +209,13 @@ def _file(root: Path, name: str) -> web.FileResponse:
 def app(bot: Any, auth: Auth, config_path: str, logs: previewlog.Buffer | None = None,
         activity: Callable[[], dict | None] = lambda: None) -> web.Application:
     snap: dict[str, Any] = {"at": -1e9, "data": None}
-    snap_lock, save_lock = asyncio.Lock(), asyncio.Lock()
+    snap_lock = asyncio.Lock()
     allowed = sources()
     metadata = schemaview.document()
 
     @web.middleware
     async def guard(request: web.Request, handler: Any) -> web.StreamResponse:
-        if not await auth.ok(request.headers.get("Authorization", "")):
+        if not await auth.ok(request.headers.get("Authorization", ""), request.remote or ""):
             raise web.HTTPUnauthorized(text="login required", headers={"WWW-Authenticate": REALM})
         return await handler(request)
 
@@ -207,14 +252,8 @@ def app(bot: Any, auth: Auth, config_path: str, logs: previewlog.Buffer | None =
                 snap["data"], snap["at"] = await previewdata.dump(bot), time.monotonic()
         return web.json_response(snap["data"])
 
-    def current() -> str:
-        # The path comes from the operator's environment/default, never HTTP input. reviewed 2026-11
-        # bearer:disable python_lang_path_traversal
-        with open(config_path, encoding="utf-8") as f:
-            return f.read()
-
     async def get_config(_request: web.Request) -> web.StreamResponse:
-        return web.json_response({"toml": previewcfg.subset(current()), "live": True, "schema": metadata})
+        return web.json_response({"toml": previewcfg.subset(bot.settings.base), "live": True, "schema": metadata})
 
     async def put_config(request: web.Request) -> web.StreamResponse:
         origin = request.headers.get("Origin")
@@ -229,22 +268,22 @@ def app(bot: Any, auth: Auth, config_path: str, logs: previewlog.Buffer | None =
         text = body.get("toml") if isinstance(body, dict) else None
         if not isinstance(text, str):
             raise web.HTTPBadRequest(text="body must be {\"toml\": text}")
-        async with save_lock:
-            base = current()
+        async with bot.settings.lock:
+            base = bot.settings.base
             diagnostics, cfg = previewcfg.check(text, base)
             if cfg is None:
                 return web.json_response({"diagnostics": diagnostics}, status=422)
             try:
                 values = previewcfg.unmask(tomllib.loads(text), tomllib.loads(base))
-                await asyncio.to_thread(previewcfg.write, config_path, previewcfg.splice(base, values))
+                updated = previewcfg.splice(base, values)
+                effective = configstate.candidate(updated, bot.settings.values)
+                await bot.settings.write_base(bot, config_path, updated, effective)
+            except ValueError as e:
+                return web.json_response({"diagnostics": [previewcfg.diag(text, str(e))]}, status=422)
             except OSError as e:
                 log.warning("preview could not save %s: %s", config_path, e.strerror)
                 return web.json_response({"diagnostics": [], "error": "config.toml is read-only to the bot"},
                                          status=409)
-            previewcfg.apply(bot, cfg)
-            for board in bot.boards:
-                for message in board.messages:
-                    message.image_wanted, message.edit_slot = True, None
         log.info("preview saved the display settings to %s", config_path)
         return web.json_response({"diagnostics": diagnostics})
 

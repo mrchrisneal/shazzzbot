@@ -7,7 +7,7 @@ import discord
 import pytest
 
 from shazzzbot import board_delivery, delivery, panel
-from tests.test_bot import channel, edited, make_bot, not_found
+from tests.botkit import channel, edited, make_bot, not_found
 
 
 def prepared(tmp_path, media=False):
@@ -157,12 +157,12 @@ def test_uncertain_image_edit_keeps_the_existing_panel_until_a_full_retry(tmp_pa
         asyncio.run(board_delivery._send(bot, target, bot.main, True))
     assert bot.main.embeds == [old] and bot.main.images == {"system.png": old}
     assert bot.main.image_uncertain
-    monkeypatch.setattr(delivery, "due", lambda *_: False)
+    monkeypatch.setattr(delivery, "blocker", lambda *_: "spacing")
     assert asyncio.run(board_delivery.send(bot, target, bot.main, False)) is None
     assert bot.main.msg.edit.await_count == 1
     bot.main.msg.edit.side_effect = None
     bot.main.msg.edit.return_value = bot.main.msg
-    monkeypatch.setattr(delivery, "due", lambda *_: True)
+    monkeypatch.setattr(delivery, "blocker", lambda *_: None)
     monkeypatch.setattr(delivery, "next_upload", lambda *_: bot.main)
     monkeypatch.setattr(delivery, "refresh_at", lambda *_, **_kwargs: 0)
     assert asyncio.run(board_delivery.send(bot, target, bot.main, False))

@@ -1,13 +1,17 @@
 import errno
 import hashlib
+import io
 import json
 import os
+import zipfile
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
-from shazzzbot.helper import files, footprint
+from shazzzbot.helper import files, footprint, generation_handoff, generations
 from tests.test_helper_support import directory_mount_id
+from tools import build_helper, setup_schedule
 
 
 def put(path, data, mode=0o600):
@@ -526,7 +530,7 @@ def test_config_name_is_fixed_in_the_home(setup):
     cfg, _, _, config = setup
     wrong = config.parent / "other.json"
     with pytest.raises(ValueError, match="config.json"):
-        configuration.load_config(wrong, unraid.Unraid())
+        configuration.load_config(wrong, unraid.Unraid(), checking=True)
     cfg["_config"] = str(wrong)
     with pytest.raises(ValueError, match="config.json"):
         footprint.home(cfg)
@@ -540,7 +544,7 @@ def test_config_bounds_and_release_scheme_fail_closed(setup, setting):
     path = setup[3]
     files.write_private(path, json.dumps({"format": 1, **setting}).encode())
     with pytest.raises(ValueError):
-        configuration.load_config(path, unraid.Unraid())
+        configuration.load_config(path, unraid.Unraid(), checking=True)
 
 
 def test_work_directory_refuses_a_foreign_owner(setup):
@@ -574,3 +578,104 @@ def test_guard_rejects_work_mode_drift_without_changing_it(setup):
     with pytest.raises(ValueError, match="work directory"):
         footprint.guard(cfg)
     assert footprint.WORK.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.fixture
+def installed_generation(setup):
+    cfg, _, _, config = setup
+    root, hook = config.parent, footprint.HOOK
+    source = build_helper.entry_source(Path(__file__).resolve().parents[1] / "shazzzbot-helper-unraid.py")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("TRUST_FORMAT", "2\n")
+        archive.writestr("__main__.py", "pass\n")
+    data = buffer.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    manifest = json.loads((root / "helper-unraid.json").read_bytes())
+    manifest["files"] = {"helper.pyz": {"sha256": digest, "size": len(data)},
+                         footprint.BUNDLE_FILES[0]: {"sha256": hashlib.sha256(source).hexdigest(),
+                                                     "size": len(source)}}
+    with footprint.open_home(root) as fd:
+        descriptor = generations.stage(fd, data, config.read_bytes(), digest, archive_format=2,
+                                       bundle=(source, json.dumps(manifest).encode()))
+    owner = cfg["_install_id"]
+    body = setup_schedule.generation_hook(root, hook, source, owner, descriptor, None)
+    identity = {"format": 1, "install_id": owner, "hook": str(hook), "active": True,
+                "hook_sha256": hashlib.sha256(body).hexdigest()}
+    put(hook, body)
+    put(root / ".identity.json", json.dumps(identity))
+    selected = {**cfg, "_generation": descriptor, "_hook_sha256": identity["hook_sha256"],
+                "_loaded_sha256": digest}
+    return selected, root, hook, body, identity, manifest
+
+
+def test_unscheduled_hook_must_be_a_generation_selector(setup):
+    _, _, _, config = setup
+    hook = footprint.HOOK
+    schedule = hook.parent.parent.parent / "schedule.json"
+    put(schedule, "{}")
+    with footprint.open_home(config.parent) as fd:
+        value = footprint.identity(fd)
+        with pytest.raises(ValueError, match=r"^an unscheduled selector must use generation trust$"):
+            footprint.read_hook_trust(value, config.parent, require_boot=False)
+    assert schedule.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("active", ""),
+    ("different-selection", "helper bundle does not match the selected generation"),
+    ("wrong-archive-size", "helper bundle does not match its flash pins"),
+])
+def test_selected_bundle_requires_the_active_descriptor_and_flash_pins(installed_generation, case, message):
+    cfg, root, hook, _, _, manifest = installed_generation
+    descriptor = cfg["_generation"]
+    folder = root / "generations" / descriptor["id"]
+    path = folder / "helper-unraid.json"
+    if case == "different-selection":
+        cfg["_generation"] = {**descriptor, "id": "f" * 32}
+    elif case == "wrong-archive-size":
+        manifest["files"]["helper.pyz"]["size"] += 1
+        put(path, json.dumps(manifest))
+    saved = {file: file.read_bytes() for file in (path, hook, folder / "helper.pyz", root / ".identity.json")}
+    with footprint.open_home(cfg) as fd:
+        if message:
+            with pytest.raises(ValueError, match=f"^{message}$"):
+                footprint.selected_bundle(fd, cfg)
+        else:
+            assert footprint.selected_bundle(fd, cfg) == manifest
+    assert {file: file.read_bytes() for file in saved} == saved
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("conflicting-phase", "helper generation launcher changed"),
+    ("still-pending", "helper generation recovery is pending"),
+    ("different-generation", "helper generation changed"),
+    ("inactive", "helper generation launcher changed"),
+    ("changed-digest", "helper generation launcher changed"),
+    ("loaded-archive", "loaded archive no longer matches the helper generation"),
+])
+def test_generation_guard_refuses_inconsistent_selection_without_mutation(installed_generation, case, message):
+    cfg, root, hook, committed, identity, _ = installed_generation
+    identity_path = root / ".identity.json"
+    if case in {"conflicting-phase", "still-pending"}:
+        pending = generation_handoff.selector_state(committed, pending=True)
+        pending_digest = hashlib.sha256(pending).hexdigest()
+        identity["hook_sha256"] = pending_digest
+        cfg.update(_provisional="e" * 64, _commit_hook_sha256=pending_digest)
+        put(identity_path, json.dumps(identity))
+        if case == "still-pending":
+            put(hook, pending)
+    elif case == "different-generation":
+        cfg["_generation"] = {**cfg["_generation"], "id": "f" * 32}
+    elif case == "inactive":
+        put(identity_path, json.dumps({**identity, "active": False}))
+    elif case == "changed-digest":
+        cfg["_hook_sha256"] = "e" * 64
+    else:
+        cfg["_loaded_sha256"] = "e" * 64
+    saved = {path: path.read_bytes() for path in (hook, identity_path, root / "config.json")}
+    previous_cfg = deepcopy(cfg)
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        footprint.guard(cfg, readiness=True)
+    assert cfg == previous_cfg
+    assert {path: path.read_bytes() for path in saved} == saved

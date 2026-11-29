@@ -61,6 +61,13 @@ export function currentMix(text, sections) {
   return Object.keys(PRESETS).find((p) => sections.every((k) => (set[k] || "image") === PRESETS[p](k))) || null;
 }
 
+export function lintSummary(diagnostics) {
+  const errors = diagnostics.filter((d) => d.severity === "error");
+  if (!errors.length) return "";
+  const more = errors.length > 1 ? ` (+${errors.length - 1} more)` : "";
+  return `Line ${errors[0].line}: ${errors[0].message}${more}`;
+}
+
 // Whole-document snapshots for the Undo button; Ctrl-Z stays the editor's own history.
 export function createConfigHistory(limit = 20) {
   const stack = [];

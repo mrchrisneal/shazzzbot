@@ -4,6 +4,7 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import tzinfo
 from typing import NamedTuple
 
@@ -12,10 +13,12 @@ from PIL import Image, ImageDraw, ImageFont
 from . import __version__, renderbudget, view
 from . import ups as nut
 from .charts import BG, GREEN, GRID, RED, TEXT, YELLOW, _fonts, _mix, ramp, text_width
+from .glyphs import BLOCKS
 from .host import Snapshot
 from .jellyfin import KINDS
 from .jobs import Active, dur
 from .panel import (
+    CONT,
     CORES,
     CRITICAL,
     FINE,
@@ -27,10 +30,12 @@ from .panel import (
     clip,
     level,
     plural,
+    size,
     uptime,
     worst,
 )
 from .panel import Row as Alert
+from .spark import TREND_WIDTH, spark
 from .tasktimes import elapsed
 
 W, ROW_H = 800, 50
@@ -110,73 +115,121 @@ def _ups_shutdown(row: Row, setting: dict | None) -> Row:
                         lines=(row.lines[0], note, *row.lines[1:]), marks=(row.marks[0], FINE, *row.marks[1:]))
 
 
+def ups_load(reading: nut.Reading) -> str:
+    watts = "" if reading.watts is None else f"{'~' * reading.estimated}{reading.watts:.0f} W"
+    if reading.load is None:
+        return watts
+    return f"{reading.load:.0f}% load" + (f" ({watts})" if watts else "")
+
+
 def ups_row(reading: nut.Reading, th: Thresholds, shutdown: dict | None = None) -> Row:
     if not reading.status:
         return _ups_shutdown(Row("UPS", "no data", dot=WARNING, issues=((WARNING, "UPS: no data"),)), shutdown)
     flags = set(reading.status)
     state = CRITICAL if flags & {"LB", "RB", "FSD", "OFF", "OVER"} else WARNING \
         if flags & {"OB", "ALARM", "BYPASS", "WAIT"} or flags - nut.STATUS.keys() else FINE
+    load = ups_load(reading)
     parts = (f"{reading.charge:.0f}%" if reading.charge is not None else "charge no data",
-             f"{elapsed(reading.runtime)} left" if reading.runtime is not None else "runtime no data", reading.words)
+             f"{elapsed(reading.runtime)} left" if reading.runtime is not None else "runtime no data",
+             reading.words)
     marks = (WARNING if reading.charge is None else FINE, WARNING if reading.runtime is None else FINE, state)
     lv = max(marks)
-    lines = (f"{parts[0]} - {parts[1]}", parts[2])
+    lines = (f"{parts[0]} - {parts[1]}", parts[2], *[load] * bool(load))
     row = bar("UPS", "    ".join(lines), reading.charge or 0.0, *th["resource"], state=lv)
     spans = tuple((sep + part, (TEXT, YELLOW, RED)[mark]) for sep, part, mark in zip(("", " - ", "    "), parts, marks))
+    spans += (((", " if parts[2] else "") + load, TEXT),) * bool(load)
     return _ups_shutdown(row._replace(fill=None if reading.charge is None else row.fill, spans=spans, lines=lines,
-                                     marks=(max(marks[:2]), state),
+                                     marks=(max(marks[:2]), state, *[FINE] * bool(load)),
                                      issues=((lv, "UPS: " + "  ".join(lines)),) if lv > FINE else ()), shutdown)
 
 
 def rows(s: Snapshot, th: Thresholds, os_name: str = "", os_update: str = "",
          usage: tuple[float, float] | None = None, load_then: tuple[float, float, float] | None = None,
-         hostname: str = "", ups: nut.Reading | None = None, ups_shutdown: dict | None = None) -> list[Row]:
+         hostname: str = "", ups: nut.Reading | None = None, ups_shutdown: dict | None = None, *,
+         api: bool = False) -> list[Row]:
 
-    out = [Row("Hostname", hostname)] if hostname else []
+    host = clip(hostname, 64) if api else hostname
+    out = [Row("Hostname", host or "-")] if host or api else []
     if os_name:
         out.append(Row("OS", os_name, note="(update available!)" if os_update else ""))
-    out.append(Row("Uptime", uptime(s.uptime_s),
-                   dot=CRITICAL if s.uptime_s < 900 else WARNING if s.uptime_s < 3600 else FINE))
-    out += [bar("CPU", f"{s.cpu_pct:.0f}%    (iowait {s.iowait_pct:.0f}%)", s.cpu_pct, *th["resource"],
-                hot=f"{s.cpu_pct:.0f}%"),
-            bar("RAM", f"{capacity(s.ram_used_mb, s.ram_total_mb, 1024, 'GB')}    ({s.ram_pct:.0f}%)",
-                s.ram_pct, *th["resource"], hot=f"{s.ram_pct:.0f}%")]
+    elif api:
+        out.append(Row("OS", "-"))
+    up = s.uptime_s
+    out.append(Row("Uptime", "-") if up is None else Row(
+        "Uptime", uptime(up), dot=CRITICAL if up < 900 else WARNING if up < 3600 else FINE))
+    wait = "-" if s.iowait_pct is None else f"{s.iowait_pct:.0f}%"
+    cpu = "-" if s.cpu_pct is None else f"{s.cpu_pct:.0f}%"
+    cpu_text = f"{cpu}    (iowait {wait})"
+    out.append(Row("CPU", cpu_text) if s.cpu_pct is None else
+               bar("CPU", cpu_text, s.cpu_pct, *th["resource"], hot=cpu))
+    if api and not s.cpu_cores:
+        out.append(Row("Cores", "-"))
+    ram = s.ram_pct
+    if ram is None or s.ram_used_mb is None or s.ram_total_mb is None:
+        out.append(Row("RAM", "-"))
+    else:
+        cap = capacity(s.ram_used_mb, s.ram_total_mb, 1e9 / 2**20, "GB")
+        out.append(bar("RAM", f"{cap}    ({ram:.0f}%)", ram, *th["resource"], hot=f"{ram:.0f}%"))
     if s.temp_c is not None:
         warn, crit = th["temp"]
         out.append(bar("Temp", f"{s.temp_c:.0f}{DEG}C", s.temp_c, warn, crit, full=crit, low=ROOM_C, calm=warn - 15,
                        hot=f"{s.temp_c:.0f}{DEG}C"))
-    spans: list[tuple[str | float, RGB]] = []
-    levels = [level(v / CORES, th["load"]) for v in s.load]
-    for v, then, name, lv in zip(s.load, load_then or s.load, ("1m", "5m", "15m"), levels):
-        angle = swivel(v, then)
-        spans += [(f"{v:.2f}", (TEXT, YELLOW, RED)[lv]), (f" ({name})  ", TEXT),
-                  (angle, swivel_colour(angle)), (" " * 8, TEXT)]
-    out.append(Row("Load", "", spans=tuple(spans[:-1]), level=max(levels),
-                   cols=tuple(f"{v:.2f} ({name})" for v, name in zip(s.load, ("1m", "5m", "15m")))))
-    r, w = sig3(s.disk_read_mbs, 1024, "B/s"), sig3(s.disk_write_mbs, 1024, "B/s")
-    busy = f"({s.disk_util_pct:.0f}% busiest)"
-    out.append(bar("Disk I/O", f"R {r}   W {w}   {busy}", s.disk_util_pct, *th["resource"],
-                   state=level(s.disk_util_pct, th["disk_busy"]),
-                   hot=f"{s.disk_util_pct:.0f}% busiest")._replace(cols=(f"R {r}", f"W {w}", busy)))
-    net = (f"{DOWN} {sig3(s.net_rx_mbps, 1000, 'bps')}", f"{UP} {sig3(s.net_tx_mbps, 1000, 'bps')}")
-    if s.net_speed_mbps:
+    elif api:
+        out.append(Row("Temp", "-"))
+    if s.load is None:
+        out.append(Row("Load", "-"))
+    else:
+        spans: list[tuple[str | float, RGB]] = []
+        levels = [level(v / CORES, th["load"]) for v in s.load]
+        for v, then, name, lv in zip(s.load, load_then or s.load, ("1m", "5m", "15m"), levels):
+            angle = swivel(v, then)
+            spans += [(f"{v:.2f}", (TEXT, YELLOW, RED)[lv]), (f" ({name})  ", TEXT),
+                      (angle, swivel_colour(angle)), (" " * 8, TEXT)]
+        out.append(Row("Load", "", spans=tuple(spans[:-1]), level=max(levels),
+                       cols=tuple(f"{v:.2f} ({name})" for v, name in zip(s.load, ("1m", "5m", "15m")))))
+    if (s.disk_io_unmeasured or s.disk_read_mbs is None or s.disk_write_mbs is None
+            or s.disk_util_pct is None):
+        read, write, util = (s.disk_read_mbs, s.disk_write_mbs, s.disk_util_pct) \
+            if api and not s.disk_io_unmeasured else (None, None, None)
+        r = "-" if read is None else sig3(read, 1024, "B/s")
+        w = "-" if write is None else sig3(write, 1024, "B/s")
+        cols = (f"R {r}", f"W {w}", "(busiest -)" if util is None else f"({util:.0f}% busiest)")
+        out.append(Row("Disk I/O", "   ".join(cols), cols=cols))
+    else:
+        r, w = sig3(s.disk_read_mbs, 1024, "B/s"), sig3(s.disk_write_mbs, 1024, "B/s")
+        busy = f"({s.disk_util_pct:.0f}% busiest)"
+        out.append(bar("Disk I/O", f"R {r}   W {w}   {busy}", s.disk_util_pct, *th["resource"],
+                       state=level(s.disk_util_pct, th["disk_busy"]),
+                       hot=f"{s.disk_util_pct:.0f}% busiest")._replace(cols=(f"R {r}", f"W {w}", busy)))
+    rx = "-" if s.net_rx_mbps is None else sig3(s.net_rx_mbps, 1000, "bps")
+    tx = "-" if s.net_tx_mbps is None else sig3(s.net_tx_mbps, 1000, "bps")
+    net = (f"{DOWN} {rx}", f"{UP} {tx}")
+    if s.net_speed_mbps and s.net_rx_mbps is not None and s.net_tx_mbps is not None:
         pct = 100 * max(s.net_rx_mbps, s.net_tx_mbps) / s.net_speed_mbps
         link = f"({pct:.0f}% of link)"
         out.append(bar("Net I/O", f"{net[0]}   {net[1]}   {link}", pct, *th["resource"],
                        hot=f"{pct:.0f}% of link")._replace(cols=(*net, link)))
     else:
         out.append(Row("Net I/O", f"{net[0]}   {net[1]}", cols=net))
+    if api or s.net_rx_bytes or s.net_tx_bytes or s.net_rx_bytes is None or s.net_tx_bytes is None:
+        rx = "-" if s.net_rx_bytes is None else size(s.net_rx_bytes / 1024)
+        tx = "-" if s.net_tx_bytes is None else size(s.net_tx_bytes / 1024)
+        total = (f"{DOWN} {rx}", f"{UP} {tx}")
+        out.append(Row("Net total", f"{total[0]}   {total[1]}", cols=total))
     if usage:
         pct = 100 * usage[0] / usage[1]
-        out.append(bar("Array", f"{capacity(usage[0], usage[1], 2**30, 'TB')}    ({pct:.0f}%)",
+        out.append(bar("Array", f"{size(usage[0])}/{size(usage[1])}    ({pct:.0f}%)",
                        pct, *th["disk_full"], hot=f"{pct:.0f}%"))
+    elif api:
+        out.append(Row("Array", "-"))
     if ups is not None:
         out.append(ups_row(ups, th, ups_shutdown))
     return out
 
 
 def status_rows(issues: list[Alert], active: list[Active], soonest: list[tuple[float, str]],
-                streams: Counter[str] | None, jellyfin: bool, colours: dict[str, int] | None = None) -> list[Row]:
+                streams: Counter[str] | None, jellyfin: bool, colours: dict[str, int] | None = None, *,
+                activity_known: bool = True) -> list[Row]:
     crit = sum(lv == CRITICAL for lv, _ in issues)
     warn = len(issues) - crit
     counts = ([(DOT, RED), (f"{crit} critical", TEXT)] * bool(crit)
@@ -195,7 +248,8 @@ def status_rows(issues: list[Alert], active: list[Active], soonest: list[tuple[f
                        marks=(WARNING if any(n in (colours or {}) for _, n, _ in active[3:]) else FINE,
                               *(WARNING if n in (colours or {}) else FINE for _, n, _ in shown))))
     else:
-        out.append(Row("Tasks", f"next:  {soonest[0][1]} in {dur(soonest[0][0])}" if soonest else "idle"))
+        out.append(Row("Tasks", f"next:  {soonest[0][1]} in {dur(soonest[0][0])}" if soonest else
+                       "idle" if activity_known else "-"))
     if jellyfin:
         if streams is None:
             out.append(Row("Jellyfin", "unreachable", dot=CRITICAL))
@@ -233,10 +287,38 @@ def _text(im: Image.Image, d: ImageDraw.ImageDraw, x: float, cy: float, text: st
     return x
 
 
-IN_FEED = {"CPU", "RAM", "Temp", "Load", "Disk I/O", "Net I/O", "Array"}  # the Alerts row's feed already lists these
+# The Alerts row's feed already lists these; Maintenance is its own banner row.
+IN_FEED = {"CPU", "RAM", "Temp", "Load", "Disk I/O", "Net I/O", "Array", "Maintenance"}
 
 
-def section(title: str, subtitle: str, upcoming: str, table: list[Row], status: tuple[int, str] | None) -> Section:
+CORE_LINE = 16
+CORE_LINES = 8
+SERIES = {"CPU": (1,), "RAM": (2,), "Disk I/O": (3, 4), "Net I/O": (5, 6)}  # disk and net plot the sum
+
+
+def trends(samples: Sequence[Sequence[float]], window: float, now: float) -> dict[str, str]:
+    """Sparklines for the text and embed System rows; empty when no sample falls in the window."""
+    got = [s for s in samples if now - window <= s[0] <= now]
+    if not got:
+        return {}
+    return {label: spark([(s[0], sum(s[i] for i in cols)) for s in got], TREND_WIDTH, start=now - window, end=now)
+            for label, cols in SERIES.items()}
+
+
+def cores(pcts: Sequence[float] | None) -> list[str]:
+    """One block per core by current load, CORE_LINE to a line and at most CORE_LINES lines."""
+    if pcts is None:
+        return ["-"]
+    cap = CORE_LINE * CORE_LINES
+    shown = "".join(BLOCKS[min(7, max(0, int(p / 100 * 8)))] if math.isfinite(p) else BLOCKS[0] for p in pcts[:cap])
+    lines = [shown[i:i + CORE_LINE] for i in range(0, len(shown), CORE_LINE)]
+    if len(pcts) > cap:
+        lines[-1] += f" +{len(pcts) - cap}"
+    return lines
+
+
+def section(title: str, subtitle: str, upcoming: str, table: list[Row], status: tuple[int, str] | None,
+            trend: dict[str, str] | None = None, core_lines: Sequence[str] = ()) -> Section:
     """The System section for the text and embed views; the image view draws `table` with render()."""
     widths = [max((len(r.cols[i]) for r in table if len(r.cols) > i), default=0) for i in range(3)]
 
@@ -247,25 +329,36 @@ def section(title: str, subtitle: str, upcoming: str, table: list[Row], status: 
             return "  ".join(r.lines)
         text = "".join(t for t, _ in r.spans if isinstance(t, str) and t != DOT) if r.spans else r.text
         return re.sub(" {2,}", "  ", text).strip() + (f" {r.note}" if r.note else "")
-    first = ("Hostname", "OS", "Uptime", "Temp")  # Temp up front, so CPU, RAM and Load share an embed row
+    # Temp up front, so CPU, RAM and Load share an embed row
+    first = ("Maintenance", "Hostname", "OS", "Uptime", "Temp")
     table = sorted(table, key=lambda r: first.index(r.label) if r.label in first else len(first))
     rows = [(max(r.dot, r.level), (r.label, plain(r))) for r in table]
     issues = [i for r, (lv, cells) in zip(table, rows) if lv > FINE and r.label not in IN_FEED
               for i in ([a for a in r.issues if a[0] > FINE] or [(lv, f"{cells[0]}: {cells[1]}")])]
-    if status:
-        rows.append((status[0], ("Nodes", status[1])))
     def marks(r: Row, value: str) -> tuple[int, ...]:
         hot = {t.strip(): (YELLOW, RED).index(c) + 1 for t, c in r.spans if isinstance(t, str) and c in (YELLOW, RED)}
         found = tuple(max((lv for t, lv in hot.items() if t and t in v), default=FINE)
                       for v in re.split(" {2,}", value))
         return r.marks or (found if any(found) else ())
-    return Section("system", title, [Part(rows, cut=None, grid=True,
-                                          marks=[() if r.colours and not r.lines else marks(r, cells[1])
-                                                 for r, (_, cells) in zip(table, rows)],
-                                          colours=[() if r.lines else r.colours for r in table])], subtitle,
-                   f"Shazzzbot v{__version__} (Update at {upcoming})",
-                   stamp=True, issues=list(dict.fromkeys(
-                       issues + [(lv, f"{cells[0]}: {cells[1]}") for lv, cells in rows[len(table):] if lv > FINE])))
+    out: list[tuple[int, tuple[str, ...]]] = []
+    out_marks: list[tuple[int, ...]] = []
+    out_colours: list[tuple[int, ...]] = []
+    for r, row in zip(table, rows):
+        out.append(row)
+        out_marks.append(() if r.colours and not r.lines else marks(r, row[1][1]))
+        out_colours.append(() if r.lines else r.colours)
+        extra: list[tuple[int, tuple[str, ...]]] = [(CONT, ("", trend[r.label]))] if trend and r.label in trend else []
+        if r.label == "CPU" and core_lines:
+            extra += [(FINE, ("Cores", core_lines[0])), *((CONT, ("", line)) for line in core_lines[1:])]
+        out += extra
+        out_marks += [()] * len(extra)
+        out_colours += [()] * len(extra)
+    if status:
+        out.append((status[0], ("Nodes", status[1])))
+        if status[0] > FINE:
+            issues.append((status[0], f"Nodes: {status[1]}"))
+    return Section("system", title, [Part(out, cut=None, grid=True, marks=out_marks, colours=out_colours)], subtitle,
+                   f"Shazzzbot v{__version__} (Update at {upcoming})", stamp=True, issues=list(dict.fromkeys(issues)))
 
 
 def node_status(nodes: list[tuple[int, float | None]], outdated: bool = False) -> tuple[int, str]:

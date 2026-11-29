@@ -67,16 +67,18 @@ def fetch_runtime(out: Path) -> None:
         runtime.append((file, entry["sha256"], url, fetch(url, entry["sha256"], out / file)))
     for name, wheel in pins["wheels"].items():
         runtime.append((name, wheel["sha256"], wheel["url"], fetch(wheel["url"], wheel["sha256"], out / name)))
-    write_manifest(runtime)
+    if out.resolve() == (PAGE / "pyodide").resolve():
+        write_manifest(runtime)
 
 
 def write_manifest(runtime: list[tuple[str, str, str, bytes]]) -> None:
     vendored = sorted(p for p in (PAGE / "vendor").glob("*.js"))
     stamp = hashlib.sha256(b"".join(sha.encode() for _, sha, _, _ in runtime)
-                           + b"".join(p.read_bytes() for p in vendored)).hexdigest()[:12]
+                           + b"".join(p.read_bytes() for p in (*vendored, PAGE / "sw.js", PAGE / "loader.js"))
+                           ).hexdigest()[:12]
     manifest = {
         "stamp": stamp,
-        "runtime": [{"name": n, "bytes": len(data), "url": url} for n, _, url, data in runtime],
+        "runtime": [{"name": n, "bytes": len(data), "url": url, "sha256": sha} for n, sha, url, data in runtime],
         "vendor": [{"path": p.relative_to(PAGE).as_posix(), "bytes": p.stat().st_size} for p in vendored]}
     (PAGE / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
 

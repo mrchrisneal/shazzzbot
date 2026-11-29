@@ -42,8 +42,7 @@ def test_real_wizard_uses_generated_example_without_network(tmp_path, monkeypatc
     examples = tmp_path / "examples"
     schema_export.write(examples)
     (examples / ".env.example").write_text((ROOT / ".env.example").read_text())
-    for name in ("SHAZZZBOT_APP_ID", "SHAZZZBOT_RELAY_URL", "SHAZZZBOT_RELAY_KEY", "SHAZZZBOT_RELAY_FINGERPRINT",
-                 "SHAZZZBOT_HELPER_KEY", "RELAY_URL", "RELAY_KEY", "RELAY_FINGERPRINT"):
+    for name in ("SHAZZZBOT_APP_ID", "SHAZZZBOT_RELAY", "SHAZZZBOT_HELPER_KEY", "RELAY"):
         monkeypatch.delenv(name, raising=False)
     for name, value in {"SHAZZZBOT_DISCORD_TOKEN": TOKEN, "DISCORD_TOKEN": TOKEN,
                         "SHAZZZBOT_GUILD_ID": GUILD, "SHAZZZBOT_STATUS_CHANNEL_ID": A,

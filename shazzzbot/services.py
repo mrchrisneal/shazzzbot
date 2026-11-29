@@ -3,12 +3,14 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import os
 import re
 import socket
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -16,7 +18,7 @@ from . import schema
 from .docker import Container
 from .panel import CRITICAL, FINE, ICON_TEXT_WIDTH, WARNING, WIDTH, Part, Section
 
-log = logging.getLogger("shazzzbot")
+log = logging.getLogger(__name__)
 
 SLOW_MS = 1500
 TIMEOUT = aiohttp.ClientTimeout(total=8, connect=4)
@@ -24,6 +26,8 @@ AUTH_WALL = frozenset({401, 403})
 BODY_LIMIT = 65536
 NA, SKIP = "N/A", "-"  # not configured; not reached because an earlier stage failed
 STAGES = ("local", "vpn", "public")
+KEYED_NETS = tuple(ipaddress.ip_network(n) for n in
+                   ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fd00::/8"))
 COLUMNS = tuple(schema.default("services", "columns"))
 
 
@@ -39,6 +43,10 @@ class Service:
     vpn_tcp: str = schema.default("service_check", "vpn_tcp")
     public_tcp: str = schema.default("service_check", "public_tcp")
     every: int | None = schema.default("service_check", "every")
+    tls_name: str = schema.default("service_check", "tls_name")
+    tls_sha256: str = schema.default("service_check", "tls_sha256")
+    token_env: str = schema.default("service_check", "token_env")
+    allow_http: bool = schema.default("service_check", "allow_http")
 
 
 class Result(NamedTuple):
@@ -58,9 +66,24 @@ def validate(raw: list[dict]) -> list[Service]:
         s = Service(**entry)
         if not (s.container or s.url or s.vpn_url or s.public_url or s.tcp or s.vpn_tcp or s.public_tcp):
             raise SystemExit(f"[[services.checks]] entry {i + 1}: needs a name and a container, URL, or TCP target")
+        if s.tls_name and s.tls_sha256:
+            raise SystemExit(f"[[services.checks]] {s.name}: choose either tls_name or tls_sha256")
+        if (s.tls_name or s.tls_sha256) and not (s.url.startswith("https://") or s.vpn_url.startswith("https://")):
+            raise SystemExit(f"[[services.checks]] {s.name}: TLS settings need a local or VPN HTTPS URL")
+        if s.tls_name and not valid_tls_name(s.tls_name):
+            raise SystemExit(f"[[services.checks]] {s.name}: tls_name must be a DNS name or IP address")
         minimum = 1 if s.container else 60
         if s.every is not None and s.every < minimum:
             raise SystemExit(f"[[services.checks]] {s.name}: every must be whole seconds, {minimum} or more")
+        for u in (s.url, s.vpn_url, s.public_url):
+            try:
+                parts = urlsplit(u)
+                parts.port  # noqa: B018 -- raises ValueError on a bad port; reviewed 2026-11
+            except ValueError:
+                raise SystemExit(f"[[services.checks]] {s.name}: a check URL has a malformed host or port") from None
+            if "@" in parts.netloc:
+                raise SystemExit(f"[[services.checks]] {s.name}: a check URL cannot hold a user name or password")
+        validate_key(s)
         for u, tcp in ((s.url, s.tcp), (s.vpn_url, s.vpn_tcp), (s.public_url, s.public_tcp)):
             if u and tcp:
                 raise SystemExit(f"[[services.checks]] {s.name}: choose either URL or TCP for each stage")
@@ -74,6 +97,41 @@ def validate(raw: list[dict]) -> list[Service]:
                     raise SystemExit(msg) from None
         out.append(s)
     return out
+
+
+def validate_key(s: Service) -> None:
+    if s.allow_http and not s.token_env:
+        raise SystemExit(f"[[services.checks]] {s.name}: allow_http needs token_env")
+    if not s.token_env:
+        return
+    keyed = [u for u in (s.url, s.vpn_url) if u]
+    if not keyed:
+        raise SystemExit(f"[[services.checks]] {s.name}: token_env needs a local or VPN URL")
+    for u in keyed:
+        if not keyed_host(urlsplit(u).hostname or ""):
+            raise SystemExit(f"[[services.checks]] {s.name}: a keyed URL must use a private, loopback or Tailscale IP")
+        if u.startswith("http://") and not s.allow_http:
+            raise SystemExit(f"[[services.checks]] {s.name}: sending the key over http needs allow_http = true")
+    log.debug("service %s: local and VPN probes send the key from %s", s.name, s.token_env)
+
+
+def keyed_host(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or any(ip in n for n in KEYED_NETS if n.version == ip.version)
+
+
+def valid_tls_name(name: str) -> bool:
+    if "%" in name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return len(name) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in name.split("."))
+    return True
 
 
 def tcp_target(target: str) -> tuple[str, int]:
@@ -119,30 +177,43 @@ def container_state(name: str, cs: list[Container]) -> tuple[int, str]:
     return FINE, "ok"
 
 
-async def probe(http: aiohttp.ClientSession, url: str, expect: str = "") -> tuple[bool, str, float]:
-    """(passed, what to show, elapsed ms). Redirects are not followed: a 3xx means the server answered."""
+async def probe(http: aiohttp.ClientSession, url: str, expect: str = "", *,
+                tls_name: str = "", pin: str = "", token: str = "") -> tuple[bool, str, float]:
+    """(passed, what to show, elapsed ms). Redirects are not followed: a 3xx means the server answered.
+    With a token only a 2xx passes, so a wrong key or a wall in front never reads as up."""
     t0 = time.perf_counter()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
-        async with http.get(url, allow_redirects=False, timeout=TIMEOUT) as r:
+        if url.startswith("https://"):
+            ssl = aiohttp.Fingerprint(bytes.fromhex(pin)) if pin else True
+            request = http.get(url, allow_redirects=False, timeout=TIMEOUT, ssl=ssl, server_hostname=tls_name or None,
+                               headers=headers)
+        else:
+            request = http.get(url, allow_redirects=False, timeout=TIMEOUT, headers=headers)
+        async with request as r:
             body = await r.content.read(BODY_LIMIT) if expect else b""
             status, challenged = r.status, r.headers.get("cf-mitigated") == "challenge"
     except TimeoutError:
         return False, "timeout", 0.0
     except aiohttp.ClientConnectorDNSError:
         return False, "DNS", 0.0
-    except aiohttp.ClientSSLError:
+    except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
         return False, "TLS", 0.0
     except aiohttp.ClientConnectorError as e:
         return False, "refused" if isinstance(e.os_error, ConnectionRefusedError) else "no route", 0.0
     except aiohttp.ClientError:
         return False, "bad reply", 0.0
+    except ValueError:
+        return False, "TLS", 0.0
     ms = (time.perf_counter() - t0) * 1000
+    if token and (challenged or not 200 <= status < 300):
+        return False, "CF wall" if challenged else f"HTTP {status}", ms
     if challenged:
         return True, "CF wall", ms  # Cloudflare answered with a bot challenge; the origin is not verified
     if status >= 400 and status not in AUTH_WALL:
         return False, f"HTTP {status}", ms
     if expect and expect.encode() not in body:
-        return False, "bad body", ms
+        return False, "down", ms
     return True, f"{ms:.0f}ms", ms
 
 
@@ -156,6 +227,7 @@ async def check(s: Service, cs: list[Container], http: aiohttp.ClientSession, re
     out = {k: SKIP if urls[k] or tcps[k] else NA for k in STAGES}
     box, level, passed, slow = "", FINE, False, False
     body_checked = False
+    token = os.environ.get(s.token_env, "").strip() if s.token_env else ""
 
     def done(lv: int, why: str) -> Result:
         return Result(lv, box, out["local"], out["vpn"], out["public"], why)
@@ -170,6 +242,11 @@ async def check(s: Service, cs: list[Container], http: aiohttp.ClientSession, re
         body_checked = body_checked or bool(urls[k])
         if remote and k == "public":
             got = await remote(urls[k] or "tcp://" + tcps[k], expect)
+        elif urls[k] and k != "public":
+            if s.token_env and not token:
+                out[k] = "no key"
+                return done(max(level, WARNING) if passed else CRITICAL, f"{k} no key")
+            got = await probe(http, urls[k], expect, tls_name=s.tls_name, pin=s.tls_sha256, token=token)
         else:
             got = await probe(http, urls[k], expect) if urls[k] else await probe_tcp(tcps[k])
         if got is None:

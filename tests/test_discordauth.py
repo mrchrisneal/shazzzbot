@@ -107,14 +107,28 @@ def test_config_reset_invalidates_inflight_tickets(clock):
     assert not guard.blocked(20)
 
 
-def test_channel_less_403_only_logs_and_never_blocks(clock, caplog):
+def test_channel_less_403_opens_a_local_cooldown_with_one_probe(clock, caplog):
     guard = auth.Guard()
-    for _ in range(5):
-        assert not fail(guard, 403, None)
+    path = "/api/v10/gateway/bot"
+    assert [fail(guard, 403, None) for _ in range(3)] == [False, False, True]
     assert not guard.blocked()
-    assert len(caplog.records) == 5
-    assert all("without a channel" in record.getMessage() for record in caplog.records)
-    assert not fail(guard, 200, None)
+    assert not guard.finish(guard.begin("/api/v10/users/@me"), 200)
+    with pytest.raises(auth.Blocked):
+        guard.begin(path)
+    clock[0] += auth.PROBE_EVERY
+    probe = guard.begin(path)
+    assert probe.local_probe
+    guard.check(probe)
+    with pytest.raises(auth.Blocked):
+        guard.begin(path)
+    assert not guard.finish(probe, 403)
+    with pytest.raises(auth.Blocked):
+        guard.begin(path)
+    clock[0] += auth.PROBE_EVERY
+    assert not guard.finish(guard.begin(path), 204)
+    assert not guard.begin(path).local_probe
+    assert len(caplog.records) == 1
+    assert "Discord route blocked after 3" in caplog.text and path not in caplog.text
     assert guard.begin("https://discord.com/api/v10/channels/20/messages/30?token=private").channel == 20
     assert "private" not in caplog.text
 
@@ -207,3 +221,18 @@ def test_notice_failure_is_safe_and_does_not_expose_error_content(clock, caplog,
     assert len(caplog.records) == 1
     assert caplog.records[0].getMessage() == "could not post the Discord authorization notice to the audit channel"
     assert "secret" not in caplog.text
+
+
+def test_late_route_success_cannot_clear_a_cooldown_it_did_not_probe(clock):
+    path = "/api/v10/gateway/bot"
+    guard = auth.Guard()
+    late = guard.begin(path)
+    assert [fail(guard, 403, None) for _ in range(3)] == [False, False, True]
+    assert not guard.finish(late, 200)
+    with pytest.raises(auth.Blocked):
+        guard.begin(path)
+    clock[0] += auth.PROBE_EVERY
+    probe = guard.begin(path)
+    assert probe.local_probe
+    assert not guard.finish(probe, 200)
+    assert not guard.begin(path).local_probe

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import stat
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -208,3 +209,23 @@ def test_bundle_manifest_records_match_the_actual_archive_and_entry(local):
     for name, record in result.manifest["files"].items():
         assert record["size"] == len(result.files[name])
         assert record["sha256"] == hashlib.sha256(result.files[name]).hexdigest()
+
+
+def test_platform_entry_contains_the_shared_parser_before_it_is_authenticated(local):
+    raw = (local / setup_bundle.ENTRY).read_bytes()
+    assert b"def parse_hook(" in raw and b"def trust_archive(" in raw
+    assert b"from shazzzbot.helper.hooktrust import " not in raw
+    compile(raw, setup_bundle.ENTRY, "exec")
+    with zipfile.ZipFile(local / "helper.pyz") as archive:
+        assert archive.read("TRUST_FORMAT") == b"2\n"
+        assert "helper/hooktrust.py" in archive.namelist()
+
+
+def test_bundle_output_cannot_overwrite_its_tracked_entry_source(tmp_path):
+    source = tmp_path / "shazzzbot/helper"
+    source.mkdir(parents=True)
+    entry = tmp_path / setup_bundle.ENTRY
+    entry.write_bytes(b"source")
+    with pytest.raises(ValueError, match="differ from its source"):
+        build_helper.bundle(tmp_path, TAG, REVISION, source)
+    assert entry.read_bytes() == b"source" and not (tmp_path / "helper.pyz").exists()

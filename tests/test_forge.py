@@ -13,9 +13,14 @@ DATE = "2026-11-01T12:00:00Z"
 AT = datetime(2026, 11, 1, 12, tzinfo=UTC).timestamp()
 
 
+def make_provider(provider):
+    return provider(1) if provider is forgejo.Client else provider()
+
+
 class Response:
-    def __init__(self, value=None, *, status=200, body=None, length=None, error=None):
+    def __init__(self, value=None, *, status=200, body=None, length=None, error=None, headers=None):
         self.status = status
+        self.headers = headers or {}
         self.content_length = length
         self.body = json.dumps(value).encode() if body is None else body
         self.error = error
@@ -150,12 +155,12 @@ def test_unknown_ci_state_is_not_reported_as_a_pass():
 def test_latest_ci_uses_the_documented_endpoints_and_fields(provider, params, time_key):
     row = {"status": "completed" if provider == github.Client else "failure", "conclusion": "failure", time_key: DATE}
     client = api(Response({"total_count": 1, "workflow_runs": [row]}))
-    entries = asyncio.run(provider().ci(client, "owner/repo"))
+    entries = asyncio.run(make_provider(provider).ci(client, "owner/repo"))
     assert entries == [forge.Entry("owner/repo", ("fail",), AT, panel.CRITICAL)]
     assert client.session.get.call_args.args == ("https://forge.example/repos/owner/repo/actions/runs",)
     assert client.session.get.call_args.kwargs["params"] == params
     client = api(Response({"total_count": 0, "workflow_runs": []}))
-    assert asyncio.run(provider().ci(client, "owner/repo"))[0].values == ("no runs",)
+    assert asyncio.run(make_provider(provider).ci(client, "owner/repo"))[0].values == ("no runs",)
 
 
 def test_github_in_progress_does_not_use_an_absent_conclusion():
@@ -169,25 +174,30 @@ def test_github_in_progress_does_not_use_an_absent_conclusion():
 def test_commits_are_short_redacted_first_lines_with_commit_dates(provider, params):
     rows = [{"sha": "a" * 40, "commit": {"message": TOKEN + " title\nbody", "committer": {"date": DATE}}}] * 4
     client = api(Response(rows))
-    entries = asyncio.run(provider().pushes(client, "owner/repo"))
+    entries = asyncio.run(make_provider(provider).pushes(client, "owner/repo"))
     assert len(entries) == 3 and entries[0] == forge.Entry("owner/repo aaaaaaa", ("[redacted] title",), AT)
     assert TOKEN not in repr(entries) and "body" not in repr(entries)
     assert client.session.get.call_args.kwargs["params"] == params
     client = api(Response([]))
-    assert asyncio.run(provider().pushes(client, "owner/repo"))[0].values == ("no commits",)
+    assert asyncio.run(make_provider(provider).pushes(client, "owner/repo"))[0].values == ("no commits",)
 
 
 @pytest.mark.parametrize("provider", [forgejo.Client, github.Client])
-def test_empty_repositories_return_normal_commit_rows_on_conflict(provider):
+@pytest.mark.parametrize("limit", [3, 5])
+def test_empty_repositories_return_normal_commit_rows_on_conflict(provider, limit):
     client = api(Response(status=409))
+    client.commit_limit = limit
 
     async def go():
         for _ in range(2):
-            assert await provider().pushes(client, "owner/repo") == [forge.Entry("owner/repo", ("no commits",))]
+            assert await make_provider(provider).pushes(client, "owner/repo") == [
+                forge.Entry("owner/repo", ("no commits",))]
 
     asyncio.run(go())
     client.session.get.assert_called_once()
     assert client.session.get.call_args.args == ("https://forge.example/repos/owner/repo/commits",)
+    size_key = "limit" if provider is forgejo.Client else "per_page"
+    assert client.session.get.call_args.kwargs["params"][size_key] == limit
 
 
 @pytest.mark.parametrize("provider", [forgejo.Client, github.Client])
@@ -195,24 +205,24 @@ def test_empty_repositories_return_normal_commit_rows_on_conflict(provider):
 def test_commit_failures_other_than_empty_repository_conflicts_still_raise(provider, status):
     client = api(Response(status=status))
     with pytest.raises(forge.Problem) as error:
-        asyncio.run(provider().pushes(client, "owner/repo"))
+        asyncio.run(make_provider(provider).pushes(client, "owner/repo"))
     assert error.value.status == status
     client.session.get.assert_called_once()
 
 
 def test_empty_commit_messages_are_explicit_and_invalid_shas_fail_closed():
     client = api(Response([{"sha": "b" * 64, "commit": {"message": "", "committer": {"date": "bad"}}}]))
-    entry = asyncio.run(forgejo.Client().pushes(client, "owner/repo"))[0]
+    entry = asyncio.run(forgejo.Client(1).pushes(client, "owner/repo"))[0]
     assert entry.values == ("(empty message)",) and entry.at is None
     client = api(Response([{"sha": "../wrong"}]))
     with pytest.raises(forge.Problem):
-        asyncio.run(forgejo.Client().pushes(client, "owner/repo"))
+        asyncio.run(forgejo.Client(1).pushes(client, "owner/repo"))
 
 
 def test_a_single_large_webhook_payload_is_bounded_but_not_mistaken_for_a_full_run_list():
     row = {"status": "failure", "updated": DATE, "event_payload": "x" * 300000}
     client = api(Response({"total_count": 1, "workflow_runs": [row]}))
-    result = asyncio.run(forgejo.Client().ci(client, "owner/repo"))
+    result = asyncio.run(forgejo.Client(1).ci(client, "owner/repo"))
     assert result[0].values == ("fail",) and result[0].level == panel.CRITICAL
     client.session.get.assert_called_once()
     assert client.session.get.call_args.kwargs["params"] == {"page": 1, "limit": 1}
@@ -226,14 +236,11 @@ def test_display_redacts_endpoint_and_token_before_clipping():
     assert forge.display("message", "", "", 80) == "message"
 
 
-def test_forgejo_counts_use_separate_repo_fields_and_runner_inventory_is_not_guessed():
+def test_forgejo_counts_use_separate_repo_fields():
     client = api(Response({"open_issues_count": 3, "open_pr_counter": 2}))
-    assert asyncio.run(forgejo.Client().issues(client, "owner/repo"))[0].values == ("3", "2")
+    assert asyncio.run(forgejo.Client(1).issues(client, "owner/repo"))[0].values == ("3", "2")
     assert client.session.get.call_args.args == ("https://forge.example/repos/owner/repo",)
-    client.session.get.reset_mock()
-    runner = asyncio.run(forgejo.Client().runners(client))[0]
-    assert runner.values == ("runner API unavailable",) and runner.level == panel.WARNING
-    client.session.get.assert_not_called()
+    assert not hasattr(forgejo.Client, "runners")
 
 
 def test_github_counts_issues_and_prs_separately_and_refuses_incomplete_results():
@@ -260,8 +267,8 @@ def test_issue_counts_carry_repository_activity_and_reuse_the_cached_metadata(pr
                                           Response({"total_count": 2, "incomplete_results": False}), Response(data)]
 
     async def go():
-        entries = await provider().issues(client, "owner/repo")
-        assert await provider().issues(client, "owner/repo") == entries
+        entries = await make_provider(provider).issues(client, "owner/repo")
+        assert await make_provider(provider).issues(client, "owner/repo") == entries
         return entries
 
     assert asyncio.run(go()) == [forge.Entry("owner/repo", ("7", "2"), expected)]
@@ -288,9 +295,9 @@ def test_ci_checks_both_single_row_ends_and_uses_timestamps_not_position(provide
     client.session.get.side_effect = [Response({"total_count": 10000, "workflow_runs": [first]}),
                                       Response({"total_count": 10000, "workflow_runs": [last]})]
     async def go():
-        entries = await provider().ci(client, "owner/repo")
+        entries = await make_provider(provider).ci(client, "owner/repo")
         assert entries == [forge.Entry("owner/repo", ("pass",), AT + 300)]
-        assert await provider().ci(client, "owner/repo") == entries
+        assert await make_provider(provider).ci(client, "owner/repo") == entries
     asyncio.run(go())
     assert [call.kwargs["params"] for call in client.session.get.call_args_list] == [
         {"page": 1, size_key: 1}, {"page": 10000, size_key: 1}]
@@ -300,11 +307,12 @@ def test_ci_checks_both_single_row_ends_and_uses_timestamps_not_position(provide
 def test_ci_selects_newest_timestamp_from_unsorted_results_and_ties_use_run_id(provider):
     rows = [run_row(provider, 0, "failure"), run_row(provider, 5), run_row(provider, 1, "failure")]
     client = api(Response({"total_count": 3, "workflow_runs": rows}))
-    assert asyncio.run(provider().ci(client, "owner/repo")) == [forge.Entry("owner/repo", ("pass",), AT + 300)]
+    assert asyncio.run(make_provider(provider).ci(client, "owner/repo")) == [
+        forge.Entry("owner/repo", ("pass",), AT + 300)]
     client.session.get.assert_called_once()
     rows = [run_row(provider, 5, "failure", 22000000001), run_row(provider, 5, run_id=22000000002)]
     client = api(Response({"total_count": 2, "workflow_runs": rows}))
-    assert asyncio.run(provider().ci(client, "owner/repo"))[0].values == ("pass",)
+    assert asyncio.run(make_provider(provider).ci(client, "owner/repo"))[0].values == ("pass",)
 
 
 @pytest.mark.parametrize("body", [{"workflow_runs": []}, {"total_count": 1, "workflow_runs": []},
@@ -315,7 +323,7 @@ def test_ci_selects_newest_timestamp_from_unsorted_results_and_ties_use_run_id(p
                                                                         {"status": "failure"}]}])
 def test_inconsistent_counts_ids_and_unknown_candidate_times_do_not_claim_a_latest_run(body):
     with pytest.raises(forge.Problem, match="invalid data"):
-        asyncio.run(forgejo.Client().ci(api(Response(body)), "owner/repo"))
+        asyncio.run(forgejo.Client(1).ci(api(Response(body)), "owner/repo"))
 
 
 def test_a_disappearing_tail_run_does_not_fall_back_to_an_old_first_row():
@@ -323,4 +331,81 @@ def test_a_disappearing_tail_run_does_not_fall_back_to_an_old_first_row():
     client.session.get.side_effect = [Response({"total_count": 2, "workflow_runs": [run_row(forgejo.Client, 0)]}),
                                       Response({"total_count": 0, "workflow_runs": []})]
     with pytest.raises(forge.Problem, match="invalid data"):
-        asyncio.run(forgejo.Client().ci(client, "owner/repo"))
+        asyncio.run(forgejo.Client(1).ci(client, "owner/repo"))
+
+
+@pytest.mark.parametrize("value", ["2026-11-01 12:00:00 UTC", "2026-11-01 12:00:00 +0000",
+                                  "2026-11-01 17:30:00 +0530", "2026-11-01 04:00:00 -0800",
+                                  " 2026-11-01 12:00:00 UTC "])
+def test_token_expiration_header_formats_are_aware_and_normalized_to_utc(value):
+    assert forge.expiry(value) == AT
+
+
+@pytest.mark.parametrize("value", ["", "garbage", "2026-11-01 12:00:00", "2026-13-01 12:00:00 UTC",
+                                  "10000-11-01 12:00:00 UTC", "2026-11-01 12:00:00 +2500"])
+def test_malformed_expiration_headers_are_ignored_without_logging_the_value(value, caplog):
+    caplog.set_level("DEBUG", logger=forge.log.name)
+    raw = TOKEN if value == "garbage" else value
+    assert forge.expiry(raw) is None
+    assert forge.EXPIRY_HEADER in caplog.text
+    assert TOKEN not in caplog.text
+    if raw:
+        assert raw not in caplog.text
+
+
+def test_absent_expiration_header_is_unknown_without_a_warning(caplog):
+    caplog.set_level("DEBUG", logger=forge.log.name)
+    assert forge.expiry(None) is None
+    client = api()
+    assert client.expires is None
+    assert asyncio.run(client.get("/repos/a/b")) == {"ok": True}
+    assert client.expires is None and caplog.records == []
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 429, 500])
+def test_expiration_is_captured_before_http_status_handling(status):
+    client = api(Response({}, status=status, headers={forge.EXPIRY_HEADER: "2026-11-01 12:00:00 UTC"}))
+    if status == 200:
+        assert asyncio.run(client.get("/one")) == {}
+    else:
+        with pytest.raises(forge.Problem) as error:
+            asyncio.run(client.get("/one"))
+        assert error.value.status == status
+    assert client.expires == AT
+    client.session.get.assert_called_once()
+
+
+def test_valid_expiry_survives_later_bad_or_absent_headers_and_auth_failure(caplog):
+    client = api()
+    client.session.get.side_effect = [
+        Response({}, headers={forge.EXPIRY_HEADER: "2026-11-01 12:00:00 UTC"}),
+        Response({}, headers={forge.EXPIRY_HEADER: TOKEN}),
+        Response({}), Response(status=401),
+    ]
+
+    async def go():
+        for path in ("/valid", "/bad", "/missing"):
+            assert await client.get(path) == {}
+            assert client.expires == AT
+        with pytest.raises(forge.Problem, match="auth failed"):
+            await client.get("/refused")
+        assert client.expires == AT
+
+    caplog.set_level("DEBUG", logger=forge.log.name)
+    asyncio.run(go())
+    assert client.session.get.call_count == 4 and TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("provider", [forgejo.Client, github.Client])
+@pytest.mark.parametrize("limit", [3, 5])
+def test_commit_limit_controls_both_requested_page_size_and_returned_entries(provider, limit):
+    rows = [{"sha": f"{i:x}" * 40, "commit": {"message": f"Commit {i}", "committer": {"date": DATE}}}
+            for i in range(6)]
+    client = api(Response(rows))
+    client.commit_limit = limit
+    result = asyncio.run(make_provider(provider).pushes(client, "owner/repo"))
+    assert result == [forge.Entry("owner/repo " + f"{i:x}" * 7, (f"Commit {i}",), AT) for i in range(limit)]
+    params = {"page": 1, "limit": limit, "stat": "false", "verification": "false", "files": "false"} \
+        if provider is forgejo.Client else {"page": 1, "per_page": limit}
+    client.session.get.assert_called_once_with("https://forge.example/repos/owner/repo/commits", params=params,
+                                               headers=client.headers, timeout=forge.TIMEOUT, allow_redirects=False)

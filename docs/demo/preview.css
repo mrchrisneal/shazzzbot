@@ -73,7 +73,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 4px 12px;
+  gap: 4px 6px;
   contain: inline-size;
   min-width: 0;
   max-width: 516px;
@@ -88,6 +88,7 @@
 }
 .timing svg { flex: none; width: 14px; height: 14px; align-self: center; }
 .timing-part { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; min-width: 0; }
+.timing-part + .timing-part { flex-basis: 100%; }
 .timing-label, .timing-sep { color: var(--timing-label); }
 .timing-value { color: var(--text); font-weight: 500; }
 

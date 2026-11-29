@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { bindFormatControls, compactActivity, createActivityPoller, createDeliveryHistory, createEngine,
-  createLifecycle, profileProgress, stageTiming, timingPreference } from "./demo.js";
+  createLifecycle, profileProgress, showLint, stageTiming, timingPreference } from "./demo.js";
+
+{
+  const lint = { textContent: "", hidden: true };
+  const bad = [{ line: 2, message: "bad", severity: "error" }];
+  showLint(lint, "old", "new", bad);
+  assert.deepEqual(lint, { textContent: "", hidden: true }, "a stale draft's diagnostics are dropped");
+  showLint(lint, "x", "x", bad);
+  assert.deepEqual(lint, { textContent: "Line 2: bad", hidden: false });
+  const source = fs.readFileSync(new URL("./demo.js", import.meta.url), "utf8");
+  const status = source.match(/function status\(text, error\) \{[^}]*\}/)[0];
+  assert.ok(!status.includes("lint"), "playback and action feedback write #status only");
+  assert.equal(source.split('$("lint-status")').length, 2, "only run() writes the lint line");
+  showLint(lint, "y", "y", []);
+  assert.deepEqual(lint, { textContent: "", hidden: true });
+}
 
 {
   class Control extends EventTarget {
@@ -69,13 +84,14 @@ console.log("PASS native format controls sync tabs and profile indicators distin
 
   const history = createDeliveryHistory();
   const image = { key: "system", name: "system.png", timing: { nominal: 1800, planned_gap: 1800 } };
-  const text = { key: "tasks", at: 220, timing: { nominal: 60, planned_gap: null } };
+  const text = { key: "tasks", at: 220, timing: { nominal: 60, planned_gap: null, next: 50 } };
   const frame = { default: [[image, text]], image: [[{ ...image }]], text: [[{ ...text }]] };
   history.apply(frame);
   assert.equal(image.timing.last_success, null, "rendering does not count as a send");
   assert.equal(image.timing.sent, true, "the configured output is monitored before its first success");
   history.completed(frame.default[0], true, 100);
   history.apply(frame);
+  assert.equal(text.timing.next, 220, "the card counts down to the simulated send, not a stale engine value");
   assert.equal(image.timing.last_success, 100);
   assert.equal(text.timing.last_success, 100);
   history.completed(frame.default[0], false, 160);

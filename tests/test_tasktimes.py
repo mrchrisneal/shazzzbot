@@ -110,3 +110,22 @@ def test_parity_ignores_cancelled_other_actions_unknown_formats_and_bad_duration
 def test_parity_invalid_last_duration_does_not_reuse_an_older_valid_run(value):
     text = f"Nov 09 12:00:00|3900|100 MB/s|0|0|check P\nNov 10 12:00:00|{value}|100 MB/s|0|0|check P\n"
     assert tasktimes.parity_history(text, 100) == {"at": 100, "seconds": None}
+
+
+def test_mover_run_times_only_an_observed_start_and_stop():
+    run = tasktimes.MoverRun()
+    assert run.observe(True, 0) is None and run.elapsed(1) is None
+    assert run.observe(False, 5) is None
+    assert run.observe(True, 10) is None and run.elapsed(70) == 60
+    assert run.observe(True, 40) is None
+    assert run.observe(False, 100) == 90 and run.elapsed(100) is None
+    assert run.observe(True, 110) is None
+    assert run.observe(None, 120) is None and run.elapsed(120) is None
+    assert run.observe(True, 130) is None and run.observe(False, 200) is None
+
+
+def test_helper_tasks_cannot_supply_the_native_mover_record_and_elapsed_is_capped():
+    saved = {}
+    assert not tasktimes.merge(saved, {tasktimes.MOVER: {"at": 1, "seconds": 5}}, 10)
+    assert tasktimes.merge(saved, {"Mover": {"at": 1, "seconds": 5}}, 10) and list(saved) == ["Mover"]
+    assert tasktimes.elapsed(100 * 86400 - 1) == "99d 23h" and tasktimes.elapsed(100 * 86400) == ">99d"

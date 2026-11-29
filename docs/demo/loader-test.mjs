@@ -65,6 +65,18 @@ const tests = {
     assert.deepEqual([...await load({ url: "d.js", cache: true }, d)], [9]);
     assert.equal(calls(), 0);
   },
+  async "a pinned hash rejects changed bytes and a stale cached copy"() {
+    const sha = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
+    const deleted = [];
+    const cache = { match: async () => new Response(new Uint8Array([9])), put: async () => {},
+      delete: async (url) => deleted.push(url) };
+    const good = deps([() => ok([1, 2, 3])], { cache });
+    assert.deepEqual([...await load({ url: "e.wasm", cache: true, sha256: sha }, good.d)], [1, 2, 3]);
+    assert.equal(good.calls(), 1);
+    assert.deepEqual(deleted, ["https://example.test/docs/demo/e.wasm"]);
+    const bad = deps([() => ok([1, 2, 4])]);
+    await assert.rejects(load({ url: "f.wasm", sha256: sha }, bad.d), /f.wasm -- does not match its pinned hash/);
+  },
   async "healthy byte progress has no total download deadline"() {
     let elapsed = 0;
     let chunks = 0;

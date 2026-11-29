@@ -2,7 +2,7 @@
 
 # Shazzzbot
 
-[![CI](https://github.com/mrchrisneal/shazzzbot/actions/workflows/ci.yml/badge.svg)](https://github.com/mrchrisneal/shazzzbot/actions/workflows/ci.yml)
+[![Release](https://github.com/mrchrisneal/shazzzbot/actions/workflows/release.yml/badge.svg)](https://github.com/mrchrisneal/shazzzbot/actions/workflows/release.yml)
 [![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](.coveragerc)
 [![Python](https://img.shields.io/badge/python-3.14-blue?logo=python&logoColor=white)](https://www.python.org)
 [![py-cord](https://img.shields.io/badge/py--cord-5865F2?logo=discord&logoColor=white)](https://pycord.dev)
@@ -15,7 +15,7 @@
 
 **Shazzzbot: because all the good names are taken.**
 
-<p align="center"><a href="docs/demo/frames/helper/7/system.png"><img src="docs/demo/frames/helper/7/system.png" alt="System panel with high RAM, hot disks, and a list of issues in red and yellow" width="480"></a></p>
+<p align="center"><a href="docs/demo/frames/helper/21/system.png"><img src="docs/demo/frames/helper/21/system.png" alt="System panel with high RAM, hot disks, and a list of issues in red and yellow" width="480"></a></p>
 
 Shazzzbot is a Discord bot that keeps watch over your Unraid server. (For the uninitiated: a bot is an automated member of your Discord server. It posts messages and answers commands like a person would, but it never sleeps.)
 
@@ -26,7 +26,7 @@ It works from the other side too: your server members get the same at-a-glance v
 Try the panel and the settings editor in your browser on the [preview site](https://shazzzbot.neal.media).
 
 > [!WARNING]
-> Shazzzbot is **BETA** software, provided as-is with no guarantees. It is released, but new and under active development, so some things may not work properly. If something breaks, set `log_level = "debug"` in `config.toml`, restart the bot, (try to) make it happen again, then please [open an issue](https://github.com/mrchrisneal/shazzzbot/issues/new/choose) or email [chris@neal.media](mailto:chris@neal.media) with the log ([how](https://github.com/mrchrisneal/shazzzbot/wiki/Troubleshooting#logs)). Pull requests are disabled until Shazzzbot is confirmed stable.
+> **Shazzzbot should be considered BETA software, provided as-is with no guarantees.** It is released, but new and under active development, so some things may not work properly. If something breaks, set `log_level = "debug"` in `config.toml`, restart the bot, (try to) make it happen again, then please [open an issue](https://github.com/mrchrisneal/shazzzbot/issues/new/choose) or email [chris@neal.media](mailto:chris@neal.media) with the log ([how](https://github.com/mrchrisneal/shazzzbot/wiki/Troubleshooting#logs), and how to [remove private values](https://github.com/mrchrisneal/shazzzbot/wiki/Troubleshooting#share-a-log) from it). Pull requests are disabled until Shazzzbot is confirmed stable.
 
 ### The good
 
@@ -37,7 +37,7 @@ Try the panel and the settings editor in your browser on the [preview site](http
 - Draw it your way. Each section can be an image, a phone-friendly text table, or plain Discord fields. Mirror the whole panel into other channels, each in its own style.
 - Slash commands behind permission tiers. Restart an allowlisted container with a confirm button, change the chart span, or pull up the full status privately.
 - An audit channel that shows who did what. Every restart, chart request, `/blowup`, and `/update` is posted there with the name of the user. A restart is posted before it runs, and if that post fails, nothing restarts. Without an audit channel, all changes are off.
-- Locked down by default: read-only host mounts, a non-root container, and a Docker proxy that allows exactly three API calls.
+- The bot runs as a non-root user and reads the host through read-only mounts. Only six method and path pairs get through the Docker proxy.
 - A small footprint that is easy to remove. An install lives in at most three directories. Beyond those, it adds a temporary work directory in `/tmp` (RAM on Unraid), one User Scripts schedule entry, and its Docker images and containers. Setup never prunes Docker images or volumes, restarts the server, or touches the array.
   - `/mnt/user/appdata/shazzzbot`: the bot, its config, its data, and its backups in `backups/`.
   - `/mnt/user/appdata/shazzzbot-helper`: the optional Host helper only.
@@ -48,7 +48,7 @@ Try the panel and the settings editor in your browser on the [preview site](http
 - Discord caps image uploads per server and does not publish the cap. In a test, 48 uploads an hour held and refusals began near 65, counted across all channels. Uploads by other bots appear to count too. So a message that holds images changes at most once every 75 seconds, one upload shared by every output. A message with only text sections is not affected.
 - Unraid only. The array, disk, and task sections read Unraid's own files.
 - One Discord server per bot. Invite it anywhere else and it leaves.
-- The only Docker action is restart. No start, stop, logs, or shell, on purpose.
+- The bot can start, stop, or restart a container. Container logs and shells stay blocked at the Docker proxy.
 - Seven days of history, no more.
 
 ### The ugly
@@ -61,10 +61,10 @@ Support happens when free time does. Issues are read, pull requests are disabled
 
 The status message is a stack of embeds (the boxes Discord draws around bot content):
 
-- **System**: the OS version, uptime, CPU, RAM, temperature, load, disk I/O, network I/O, and array usage. It also shows alerts, tasks, and Jellyfin streams. The detailed alerts need [Netdata](#requirements).
+- **System**: the OS version, uptime, CPU, RAM, temperature, load, disk I/O, network I/O, and array usage. Alerts, tasks, and Jellyfin streams appear here too. When Netdata is configured, its active alarms are added.
 - **History**: CPU, RAM, disk I/O, and network I/O charts. In image mode, the used-space bar of each disk is under the System image.
 - **Top apps**: the ten busiest containers, VMs, and host processes by CPU and by RAM.
-- **Disks**: the temperature, used and free space, read and write rates, busy percent, errors, and SMART health of each array disk.
+- **Disks**: temperature, disk space, I/O rates, disk utilization, errors, and SMART health.
 - **Docker Containers**: the engine version, the number of containers that run, and the state of each Compose stack.
 - **Services**: the result of each service check (see [Service checks](https://github.com/mrchrisneal/shazzzbot/wiki/Service-checks)).
 - **Tasks**: the scheduled tasks that run now and the tasks that run next, plus parity checks and the mover.
@@ -76,96 +76,95 @@ The bot reads the host every `interval` seconds (default 10). Every section is a
 
 ## Requirements
 
-Shazzzbot supports Unraid only. Support for other systems, platforms, and integrations depends on feedback. For the planned work, see [Roadmap](#roadmap).
+The bot runs on Unraid. For a relay on Linux, see the [relay setup](https://github.com/mrchrisneal/shazzzbot/wiki/Installation#relay-node).
 
-- An Unraid server, and a root login on it.
+- An Unraid server with a root login and Bash.
 - `python3` 3.11 or later on the `PATH`, for `setup.sh` itself. On Unraid, go to Apps, search for "Python 3 for UNRAID", and install it.
-- Docker. The `compose-image` and `compose-build` methods also need Docker Compose v2 (the `docker compose` command). On Unraid, the Docker Compose Manager plugin supplies it.
-- `curl`. The image methods (`compose-image`, `docker-run`, and `bot-only`) also need `tar`. Only `compose-build` needs `git`.
-- Network access to `github.com`, and to `ghcr.io` for the image methods.
+- Docker. The `compose-image` and `compose-build` methods also need Docker Compose v2 or later (the `docker compose` command), which the Docker Compose Manager plugin supplies on Unraid.
+- `flock`. The install script also uses `curl`, `tar`, `gzip`, `ssh-keygen`, and `sha256sum`.
+- The image methods (`compose-image`, `docker-run`, and `bot-only`) need `curl` and `tar`. A `compose-build` install needs `git` and `curl`.
+- Network access to `github.com`. The image methods also need `ghcr.io`. Docker Hub is needed if Docker must pull the build base image or the proxy image.
 - A Discord account with permission to add a bot to your Discord server.
-- For detailed alerts only: [Netdata](https://github.com/netdata/netdata). Shazzzbot adds the alarms that Netdata raises to the alerts on the panel. Without Netdata, the alerts come only from the checks of Shazzzbot itself. Tested with the `netdata/netdata:stable` image, version 2.12.3, from the Netdata template by Data-Monkey in Community Applications, with its default configuration. See [Netdata](https://github.com/mrchrisneal/shazzzbot/wiki/Installation#optional-netdata).
-- For the optional [Host helper](https://github.com/mrchrisneal/shazzzbot/wiki/Host-helper) only: `/usr/bin/python3` 3.11 or later (the same "Python 3 for UNRAID" plugin supplies it), the User Scripts plugin, and a writable flash drive. The helper shows the scheduled tasks and the UPS shutdown setting.
-- For `deploy.sh` only: a second machine with `bash`, `ssh`, `rsync`, and Docker. The script runs the tests in Docker before it copies anything.
+- Optional [Netdata](https://github.com/netdata/netdata). Its active alarms appear in the Shazzzbot alerts.
+- For the optional [Host helper](https://github.com/mrchrisneal/shazzzbot/wiki/Host-helper) only: `/usr/bin/python3` 3.11 or later (the same "Python 3 for UNRAID" plugin supplies it), the User Scripts plugin, and a writable flash drive. Turn off SMB and NFS write access to the flash drive. Keep the helper directory on one mounted appdata pool. With the helper, the bot shows the scheduled tasks and the UPS shutdown setting.
 
 ## Integrations
 
-Everything except the Unraid host is optional. `setup.sh` finds most of them on your server and asks before it turns one on.
-
-| Integration | What Shazzzbot gets | How it connects | Setting |
-|---|---|---|---|
-| Unraid | System, array, disks, parity, and SMART health | Read-only mounts of the host files | `[host]` |
-| Docker | Containers, Compose stacks, and the engine version; restarts for `/docker` | A docker-socket-proxy: list and info are read-only, and restart is the only change it allows | `[host] docker_proxy`, `[restarts]` |
-| [Netdata](https://github.com/netdata/netdata) | Active alarms, added to the panel alerts | `GET /api/v1/alarms` | `[netdata] url` |
-| [Jellyfin](https://jellyfin.org) | Active streams | `GET /Sessions`, with an API key | `[jellyfin] url`, `JELLYFIN_KEY` |
-| NUT UPS | Charge, run time, and status | Read-only NUT protocol, port 3493 by default | `[ups] target` |
-| [Host helper](https://github.com/mrchrisneal/shazzzbot/wiki/Host-helper) | Scheduled tasks and the UPS shutdown setting | Signed requests over a Unix socket | `[helper]` |
-| Service checks | Up or down for each HTTP, HTTPS, or TCP target | Direct from the bot; public targets optionally through a relay | `[[services.checks]]` |
-| Relay | Public checks from outside your network | TLS 1.3 to a relay node, with a pinned certificate | `RELAY_*` in `.env` |
-| Forgejo and GitHub | CI results, runs, pushes, issues, and pull requests | The forge API, with a token (up to three forges) | `[[forges]]` |
-| GitHub releases | The newest Shazzzbot version, for `/update` | `api.github.com`, every six hours | None |
+[Integrations](https://github.com/mrchrisneal/shazzzbot/wiki/Integrations) lists the supported services, their settings, and the credentials they use.
 
 ## Quick start
 
-`setup.sh` installs Shazzzbot. It checks every prerequisite and shows the results in one table. Then it offers only the install methods that work: `compose-image`, `compose-build`, `docker-run`, or `bot-only`. It asks for the Discord values and can also install the Host helper. It finds the time zone, a UPS, Netdata, Jellyfin, and the containers on the server, and asks before it uses each one.
-
-1. Create a Discord application and bot, and invite the bot to your server. Copy the bot token, the server id, and the channel ids. The [Installation](https://github.com/mrchrisneal/shazzzbot/wiki/Installation) page shows each step.
-2. On the Unraid server, as root, copy and run this line. It downloads the source of the latest release to a new folder in `/tmp` and starts `setup.sh`:
+1. Create the Discord application. Copy its Application ID and bot token.
+   Follow the [Discord setup steps](https://github.com/mrchrisneal/shazzzbot/wiki/Installation#discord-application-and-bot).
+2. Run this command as root on the Unraid server:
 
    ```bash
-   d=$(mktemp -d) && curl -fsSL https://github.com/mrchrisneal/shazzzbot/releases/latest/download/source.tar.gz | tar -xz -C "$d" --strip-components=1 && bash "$d/setup.sh"
+   d=$(mktemp -d) && cd "$d" && curl -fsSLO https://github.com/mrchrisneal/shazzzbot/releases/latest/download/shazzzbot.sh && bash shazzzbot.sh install
    ```
 
-   To read the scripts first, open [`setup.sh`](https://github.com/mrchrisneal/shazzzbot/blob/main/setup.sh) on GitHub. [The setup files](https://github.com/mrchrisneal/shazzzbot/wiki/Installation#the-setup-files) links each file that it runs.
+3. Answer the prompts. Setup checks the prerequisites and lists the install methods that are available. Then it
+   asks for the Discord values.
 
-3. Answer the prompts.
+`shazzzbot.sh` downloads the release and checks the release signature first, then the archive hash. It starts
+`setup.sh` only if both checks pass. The fingerprint of the release signing key is
+`SHA256:J3QiREDolckWadYUOdNolc2h5m0m6nL4cYLoTR8E8hs`. Compare it with a fingerprint from another
+source. To read the scripts before you run them, see [The setup files](https://github.com/mrchrisneal/shazzzbot/wiki/Installation#the-setup-files).
 
-To upgrade, run the same line again and choose `Upgrade`. To skip that question, add `--upgrade` at the end of the line. The `--dry-run` option prints every action and changes nothing. For the manual install steps, see [Installation](https://github.com/mrchrisneal/shazzzbot/wiki/Installation).
+| Command | What it does |
+| --- | --- |
+| `bash shazzzbot.sh install` | Installs Shazzzbot, or changes an existing install. |
+| `bash shazzzbot.sh upgrade` | Upgrades to the latest release, and keeps your settings and data. |
+| `bash shazzzbot.sh verify` | Compares the installed files with the signed release. The installation does not change. |
+| `bash shazzzbot.sh uninstall` | Removes the install. Unless you add `--remove-data`, the data stays. |
+| `bash shazzzbot.sh recover` | Completes an interrupted setup from its verified backup. |
+
+To upgrade, use one line that downloads the latest `shazzzbot.sh` again:
+
+```bash
+d=$(mktemp -d) && cd "$d" && curl -fsSLO https://github.com/mrchrisneal/shazzzbot/releases/latest/download/shazzzbot.sh && bash shazzzbot.sh upgrade
+```
+
+Before you upgrade from 1.0.x, read the upgrade notes in [CHANGELOG.md](CHANGELOG.md).
+
+| Option | Use |
+| --- | --- |
+| `--role bot` or `--role relay` | The node type. If it is missing, a new install asks, or uses `bot` with `--yes`. An upgrade uses the recorded role. |
+| `--method NAME` | `compose-image`, `compose-build`, `docker-run`, or `bot-only`. If it is missing, a new install asks. With `--yes`, a new install needs it. An upgrade uses the recorded method. |
+| `--dir DIR` | The absolute install directory of a bot or relay. |
+| `--helper`, `--no-helper` | Install or skip the optional host helper. |
+| `--helper-only` | With `install`, installs or updates the host helper. The bot containers do not change. With `--dir`, setup can update the helper settings of that bot. |
+| `-n`, `--dry-run` | Shows the setup plan, but does not apply it. `shazzzbot.sh` still downloads the installer and extracts it. |
+| `-y`, `--yes` | Does not prompt. If an answer is missing, it fails. |
+| `--version vX.Y.Z` | Uses that release instead of the latest. It must be v1.1.0 or later. For recovery, give the installer release that printed the recovery command. |
+
+To see all options, run `bash shazzzbot.sh install --help`. If an upgrade stops and prints a recovery command, see
+[Troubleshooting](https://github.com/mrchrisneal/shazzzbot/wiki/Troubleshooting#setup-stops-with-a-recovery-command).
 
 ## Configuration
 
-Secrets go in `.env`: `DISCORD_TOKEN`, `JELLYFIN_KEY`, the helper key, the forge tokens, and the `RELAY_*` values. [`.env.example`](https://github.com/mrchrisneal/shazzzbot/blob/main/.env.example) is an example file. All other settings go in `config.toml`. [`config.example.toml`](https://github.com/mrchrisneal/shazzzbot/blob/main/config.example.toml) is an example file with every setting, each with a comment. The setup script creates `.env` and `config.toml` when they are missing. An install or upgrade does not replace a file that exists. Only `--action migrate`, or files that you supply with `--config-source`, replace them. When it installs the host helper, it sets only `SHAZZZBOT_HELPER_KEY` and `HELPER_SOCKET_DIR` in `.env` and leaves the other lines as they are.
+Credentials go in `.env`, and bot settings go in `config.toml`. See [`.env.example`](.env.example) and [`config.example.toml`](config.example.toml).
 
-The bot checks `config.toml` before it connects to Discord. If a setting is unknown, missing, or not valid, the bot stops and the log names the setting. The required settings are `config_format` (`1`), `guild_id`, and one `[[outputs]]` block.
+> [!NOTE]
+> Keep `.env` owned by root and private. Leave `UNRAID_API_KEY` unset in 1.1.0.
+> Anyone with Docker admin access can read the credentials that the container gets as environment variables.
 
-> [!TIP]
-> Experiment with your config and see the result in real time in the [Shazzzbot Editor](https://shazzzbot.neal.media), a live demo. The same editor comes with the bot: once it is installed, turn on its [preview page](https://github.com/mrchrisneal/shazzzbot/wiki/Configuration#preview) to try your settings against the live data of your own server.
+On an install or repair, setup creates the files that are missing. Before you replace a recorded deployment, restore any missing configuration, or provide the missing files with `--config-source DIR`. That directory must be private and inside `/tmp/shazzzbot-helper`. `--action migrate` writes the current config format for a recorded bot install. It does not change the running container.
+In an existing `.env`, setup can also set `DOCKER_GID` for the Docker proxy, and `SHAZZZBOT_HELPER_KEY` and `HELPER_SOCKET_DIR` for the host helper.
 
-| Setting | Default | Effect |
-|---|---|---|
-| `interval` | `10` | Seconds between host readings. The minimum is 5. |
-| `[[outputs]]` | none | One block for each status channel: `channel`, `sections`, `edit_every`, `image_every`, and an `[outputs.render]` table. |
-| `[render]` | `image` | The mode of each section: `image`, `text`, or `embed`. `[outputs.render]` overrides it for one output. |
-| `edit_every` | `60` | Seconds between edits of a message without images. The minimum is 5. |
-| `image_every` | `60` | Seconds between updates of a message that holds images. The minimum is 60. All outputs share one upload every 75 seconds or more. |
-| `[history] days` | `7` | Days of chart history to keep, from 1 to 7. |
-| `audit_channel_id` | none | The channel for the audit log. Changes are turned off without it. |
-| `commands_channel_id` | none | One more channel where the bot answers slash commands. |
-| `[helper]` | none | The socket and key of the Host helper. |
+For a new config, set `config_format = 2`, `guild_id`, and at least one `[[outputs]]` block.
+The bot converts a supported format-1 config in memory and checks the result before it connects to Discord.
+For defaults, limits, and examples, see [Configuration](https://github.com/mrchrisneal/shazzzbot/wiki/Configuration).
 
-For every setting, see [Configuration](https://github.com/mrchrisneal/shazzzbot/wiki/Configuration).
+To try a configuration in the browser, use the [Shazzzbot Editor](https://shazzzbot.neal.media).
 
 ## Slash commands
 
-The bot answers commands only in the output channels and in `commands_channel_id`.
+Commands run in `commands_channel_id`, or in the output channels when it is not set. In any other channel of the configured server, the bot sends a private reply that names the allowed channels.
 
-| Command | Tier | Effect |
-|---|---|---|
-| `/about` | everyone | Shows the version, the license, and the source code link. |
-| `/status` | view | Shows the first output in a private reply. |
-| `/panel refresh` | operate | Edits all outputs now. |
-| `/charts window` | operate | Sets the time span of the charts, from `5m` up to `[history] days`. |
-| `/blowup [reason]` | operate | Pings `blowup_user_id` five times in the current channel. |
-| `/docker restart` | operate | Restarts a container after a confirm button. |
-| `/docker restart-stack` | operate | Restarts all containers of one Compose stack. |
-| `/docker restart-group` | operate | Restarts all containers of one group in `[restarts.groups]`. |
-| `/chartgen` | view | Sends up to four history charts to you in a direct message. |
-| `/ratelimits` | view | Shows the learned Discord rate budget in a private reply. |
-| `/update` | admin | Shows the version and the update command of the bot, each relay, and the helper. |
+`/status` shows the first output in a private reply. See [Slash commands](https://github.com/mrchrisneal/shazzzbot/wiki/Slash-commands) for command options and permissions.
 
-The tiers are `view`, `operate`, and `admin`, in `[perms.*]` in `config.toml`. Each tier lists role ids and user ids. A higher tier includes the lower tiers. If a user is in no tier, the bot refuses the command.
-
-`/charts window`, `/blowup`, `/update`, and the `/docker` commands need an audit channel that the bot can reach. The `/docker` commands also need each container name to match a glob in `[restarts] allow`. If `[restarts] allow` is empty, the command restarts nothing. For the full flow, see [Slash commands](https://github.com/mrchrisneal/shazzzbot/wiki/Slash-commands).
+`/docker stats` needs a running container and an audit channel in the configured server. It reads the stats without a test post or an audit post.
+The Docker start, stop, and restart commands act only after a successful audit post. For these commands and for stats, the container name must match `[restarts] allow`. Docker stop asks you to confirm. It works only if the bot can find its own Compose project, and it refuses the containers of that project.
 
 ## Documentation
 
@@ -173,6 +172,7 @@ The full documentation is in the wiki:
 
 - [Installation](https://github.com/mrchrisneal/shazzzbot/wiki/Installation): setup steps, and deployment from another machine.
 - [Configuration](https://github.com/mrchrisneal/shazzzbot/wiki/Configuration): settings, outputs, thresholds, permissions, and environment variables.
+- [Integrations](https://github.com/mrchrisneal/shazzzbot/wiki/Integrations): services, settings, and credentials.
 - [Slash commands](https://github.com/mrchrisneal/shazzzbot/wiki/Slash-commands): commands, permission tiers, and the restart flow.
 - [Service checks](https://github.com/mrchrisneal/shazzzbot/wiki/Service-checks): check stages, table values, and the relay.
 - [Host helper](https://github.com/mrchrisneal/shazzzbot/wiki/Host-helper): install, configuration, updates, and the security model of the optional root helper.
@@ -181,16 +181,17 @@ The full documentation is in the wiki:
 
 ## Security
 
-The bot reads the host through read-only mounts. It reaches Docker only through a proxy that permits three requests: list the containers, read the engine information, and restart one container. Every command except `/about` denies access by default. Each change goes to the audit channel, and the bot posts the audit entry before it restarts a container.
+Host data reaches the bot through read-only mounts. The Docker proxy lets through container lists, engine information, one-shot stats, and container start, stop, and restart.
 
-The bot runs as a non-root user in a read-only container with all Linux capabilities dropped. It leaves any Discord server other than `guild_id`. The optional Host helper runs as root, accepts only signed requests over a Unix socket, and serves fixed reads to the bot. For the details, see [Security model](https://github.com/mrchrisneal/shazzzbot/wiki/Security-model).
+The bot runs as a non-root user in a read-only container without Linux capabilities. It leaves every Discord server except `guild_id`.
+The optional host helper runs as root and accepts authenticated requests for a fixed list of actions over a Unix socket. See [Security model](https://github.com/mrchrisneal/shazzzbot/wiki/Security-model).
 
 > [!WARNING]
 > Report a vulnerability privately. Do not open a public issue for it. See [SECURITY.md](SECURITY.md) for the steps.
 
 ## Development
 
-`./test.sh` runs the tests and the `mypy` type check in a temporary container. The script reads the image name from the `FROM` line of `Dockerfile`, so the tests use the same Python image as the bot. Docker is the only requirement. The script installs the test packages from `requirements-dev.txt` at each run:
+`./test.sh` runs pytest, then mypy, in a temporary Docker container. It uses the first base image in `Dockerfile` and installs the test packages from `requirements-dev.txt` each time it runs.
 
 ```bash
 ./test.sh
@@ -205,7 +206,6 @@ The dependency pins are in `requirements.in` and `requirements-dev.in`. `uv` com
 
 These items are planned, with no dates:
 
-- **Granular permissions.** This is the first priority. Today there are three fixed tiers: `view`, `operate`, and `admin`.
 - **DashPad merge.** The long-term goal is to merge Shazzzbot and DashPad into one all-in-one tool. DashPad is a separate project and is still in progress.
 
 ## License

@@ -1,7 +1,8 @@
 // Top bar and log helpers: activity text, profile playback, log feeds. Run: node docs/demo/bar-test.mjs
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { activityText, advance, names, profileLabel } from "./bar.js";
+import { activityText, advance, chooseProfile, frameIndex, names, playbackDeadlines, presentProfile, profileLabel,
+  profileSteps, storedFrame, usePrebuilt } from "./bar.js";
 
 assert.deepEqual(names(["disks.png", "app_history.png"]), ["Disks", "App History"]);
 assert.equal(activityText({ stage: "render", targets: ["Disks"] }), "Rendering image: Disks...");
@@ -25,6 +26,103 @@ assert.deepEqual(advance({ index: 1, step: 0 }, -1, 10, false), { index: 1, step
 assert.equal(profileLabel("Mostly good", 2), "Mostly good #3");
 assert.equal(profileLabel("Mostly good", 0), "Mostly good");
 console.log("PASS playback cycles profiles or steps within one");
+
+assert.deepEqual(playbackDeadlines([{ edit_at: null, images: [120, 240] }]), { nextEdit: 120, nextImage: 120 });
+assert.deepEqual(playbackDeadlines([{ edit_at: null, images: [120] }, { edit_at: 60, images: [] }]),
+  { nextEdit: 60, nextImage: 120 });
+assert.deepEqual(playbackDeadlines([{ edit_at: null, images: [] }]), { nextEdit: Infinity, nextImage: Infinity });
+
+{
+  assert.deepEqual([0, 1, 2, 3, 4].map((step) => frameIndex(2, step, 3)), [6, 7, 8, 8, 8]);
+  assert.equal(frameIndex(0, -1, 3), 0);
+  for (const steps of [0, -1, 1.5, undefined]) assert.throws(() => frameIndex(0, 0, steps), /invalid/);
+  const frames = { steps: 3, names: ["A", "B"], sets: {
+    helper: { frames: Array(6).fill({}) }, nohelper: { frames: Array(6).fill({}) } } };
+  const snapshots = { steps: 3, names: ["A", "B"], sets: { helper: Array(6).fill({}), nohelper: Array(6).fill({}) } };
+  assert.equal(profileSteps(frames, snapshots), 3);
+  for (const change of [(f) => { f.steps = 2; }, (f, s) => { s.steps = 4; },
+    (f) => { f.names = []; }, (f, s) => { s.names.reverse(); },
+    (f) => { f.sets.helper.frames.pop(); }, (f, s) => { s.sets.nohelper.pop(); }]) {
+    const [f, s] = structuredClone([frames, snapshots]);
+    change(f, s);
+    assert.throws(() => profileSteps(f, s), /invalid/);
+  }
+  assert.equal(profileSteps(null, snapshots), 3);
+  for (const change of [(s) => { s.steps = 2; }, (s) => { s.names = []; }, (s) => { s.sets.helper.pop(); }]) {
+    const s = structuredClone(snapshots);
+    change(s);
+    assert.throws(() => profileSteps(null, s), /invalid/);
+  }
+  const picked = { ...advance({ index: 0, step: 5 }, 1, 2, false), cycling: true, useLive: true };
+  Object.assign(picked, chooseProfile(1));
+  assert.deepEqual(picked, { index: 1, step: 0, cycling: false, useLive: false });
+}
+
+{
+  const events = [];
+  let position = { index: 1, step: 0 };
+  const options = { live: false, text: "shipped", baseline: "shipped", steps: 3,
+    feed: async (step) => events.push(["feed", step]), current: () => true,
+    prepared: () => events.push(["prepared"]), show: () => events.push(["show"]),
+    render: async () => events.push(["render"]) };
+  for (let step = 0; step < 3; step++) {
+    position = { ...position, step };
+    assert.equal(usePrebuilt({ ...options, ...position }), true);
+    await presentProfile({ ...options, ...position });
+  }
+  assert.deepEqual(events, Array.from({ length: 3 }, () => [["feed", 0], ["prepared"], ["show"]]).flat());
+  assert.equal(frameIndex(position.index, 3, 3), 5, "step 3 feeds the last prebuilt snapshot");
+  await presentProfile({ ...options, step: 3 });
+  assert.deepEqual(events.slice(-3), [["feed", 1], ["prepared"], ["render"]]);
+  await presentProfile({ ...options, step: 1, text: "edited" });
+  assert.deepEqual(events.slice(-3), [["feed", 0], ["prepared"], ["render"]], "edited config uses its step snapshot");
+  await presentProfile({ ...options, step: 9, live: true });
+  assert.deepEqual(events.slice(-3), [["feed", 0], ["prepared"], ["render"]], "live data is never varied");
+  assert.equal(usePrebuilt({ ...options, step: 1, prebuilt: false }), false);
+  await presentProfile({ ...options, step: 1, prebuilt: false });
+  assert.deepEqual(events.slice(-3), [["feed", 0], ["prepared"], ["render"]], "no prebuilt frames: render it");
+  await presentProfile({ ...options, step: 5, prebuilt: false });
+  assert.deepEqual(events.slice(-3), [["feed", 3], ["prepared"], ["render"]], "and keep varying past the capture");
+  await presentProfile({ ...options, ...chooseProfile(0) });
+  assert.deepEqual(events.slice(-3), [["feed", 0], ["prepared"], ["show"]], "profile selection returns to prebuilt output");
+  const failure = new Error("feed failed");
+  const before = events.length;
+  await assert.rejects(presentProfile({ ...options, step: 0,
+    feed: async () => { throw failure; } }), (error) => error === failure);
+  assert.equal(events.length, before);
+}
+
+{
+  let selected = 0;
+  let release;
+  const shown = [];
+  const options = { live: false, text: "shipped", baseline: "shipped", steps: 3, step: 1,
+    prepared: () => {}, render: () => assert.fail("no render for prebuilt output") };
+  const old = presentProfile({ ...options, feed: () => new Promise((resolve) => { release = resolve; }),
+    current: () => selected === 0, show: () => shown.push("old") });
+  selected = 1;
+  await presentProfile({ ...options, feed: async () => {}, current: () => selected === 1,
+    show: () => shown.push("new") });
+  release();
+  await old;
+  assert.deepEqual(shown, ["new"], "a late feed cannot replace the newly selected profile");
+}
+
+{
+  const frame = { image: [[{ name: "system.png", file: "frames/0/system.png", embed: { timestamp: "old" } }]],
+    text: [[{ embed: { title: "System" } }]] };
+  const snapshots = [{ timing: { messages: { image: [{ images: [120, 240] }] } } }];
+  const next = storedFrame([frame], snapshots, 0, 0, 3);
+  next.frame.image[0][0].embed.timestamp = "changed";
+  next.timing.messages.image[0].images[0] = 999;
+  assert.equal(frame.image[0][0].embed.timestamp, "old");
+  assert.equal(snapshots[0].timing.messages.image[0].images[0], 120, "playback cannot mutate captured schedules");
+  const held = storedFrame([frame], snapshots, 0, 0, 3, false, new Map([["system.png", "previous.png"]]));
+  assert.equal(held.frame.image[0][0].file, undefined, "text-only playback keeps the prior image cache");
+  assert.equal(frame.image[0][0].file, "frames/0/system.png");
+  assert.equal(storedFrame([frame], snapshots, 0, 0, 3, false).frame.image[0][0].file, "frames/0/system.png");
+}
+console.log("PASS profile steps, captured schedules, fast playback, live transitions and stale-feed protection");
 
 const { ACTIVITY_KEEP, push, view } = await import("./logpanel.js");
 const act = [{ t: 1, src: "activity" }, { t: 4, src: "activity" }];

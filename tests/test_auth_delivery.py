@@ -8,7 +8,7 @@ import pytest
 from yarl import URL
 
 from shazzzbot import board_delivery, chartgen, discordauth, discordlog
-from tests.test_bot import AUDIT, OPER, PANEL, channel, ctx, make_bot, wire
+from tests.botkit import AUDIT, OPER, PANEL, channel, ctx, make_bot, wire
 
 
 def failure(status):
@@ -74,12 +74,16 @@ def test_three_channel_forbiddens_do_not_block_other_channels():
     assert budget.auth.blocked(20)
 
 
-def test_forbidden_without_channel_is_logged_without_opening_any_circuit(caplog):
+def test_forbidden_without_channel_pauses_only_that_route_and_sends_no_notice(caplog):
     error = failure(403)
     http, budget, original, notice = sdk(error)
-    for _ in range(4):
+    for _ in range(discordauth.FAILURES):
         request(http, discord.http.Route("GET", "/guilds/10"), error)
-    assert not budget.auth.blocked(20) and original.await_count == 4
+    with pytest.raises(discordauth.Blocked):
+        asyncio.run(http.request(discord.http.Route("GET", "/guilds/10")))
+    assert original.await_count == discordauth.FAILURES and not budget.auth.blocked(20)
+    original.side_effect = None
+    assert asyncio.run(http.request(discord.http.Route("GET", "/guilds/11"))) == "sent"
     assert "403" in caplog.text
     notice.assert_not_awaited()
 
@@ -150,10 +154,10 @@ def test_audit_returns_false_when_its_request_hits_a_new_auth_block(tmp_path):
     assert not asyncio.run(bot.audit(ctx(OPER).author, "restart web"))
 
 
-def test_chartgen_reports_a_blocked_dm_without_raising():
+def test_chartgen_reports_a_blocked_dm_without_raising(tmp_path):
     caller = ctx(OPER)
     caller.author.send = AsyncMock(side_effect=discordauth.Blocked())
-    assert asyncio.run(chartgen.deliver(caller, [], None)) == "error"
+    assert asyncio.run(chartgen.deliver(make_bot(tmp_path), caller, [], None)) == "error"
     assert caller.respond.await_args.kwargs == {"ephemeral": True}
 
 

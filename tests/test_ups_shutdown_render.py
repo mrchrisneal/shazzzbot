@@ -1,12 +1,14 @@
 import asyncio
 import io
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image, ImageDraw
 
-from shazzzbot import helperclient, panel, sysimage, ups, view
-from tests.test_bot import make_bot
+from shazzzbot import helperclient, panel, panelwork, sysimage, ups, view
+from shazzzbot.bot import Node
+from tests.botkit import make_bot
 
 
 @pytest.mark.parametrize("mode,value,note", [("batt_level", 40, "(off at 40%)"),
@@ -71,18 +73,48 @@ def test_worst_case_shutdown_caption_grows_the_canvas_and_keeps_the_normal_bar_a
 def test_bot_reads_shutdown_settings_with_tasks_and_never_reuses_a_failed_optional_read(tmp_path, monkeypatch, caplog):
     settings = helperclient.Settings("/run/helper.sock", "TEST_HELPER_KEY")
     b = make_bot(tmp_path, helper=settings, ups="unit@nut")
+    b.helper_node = Node("helper", "example", None)
     b._read_tasks = AsyncMock(return_value=None)
     b._ups = ups.Reading(("OL",), 95, 3600)
-    ask = AsyncMock(return_value={"mode": "batt_level", "value": 40})
+    ask = AsyncMock(side_effect=lambda _settings, action: {"mode": "batt_level", "value": 40}
+                    if action == "ups_shutdown" else {"running": [], "paused": [], "stopped": []})
     monkeypatch.setattr(helperclient, "request", ask)
     asyncio.run(b.collect())
-    ask.assert_awaited_once_with(settings, "ups_shutdown")
+    assert [call.args for call in ask.await_args_list] == [(settings, "ups_shutdown"), (settings, "vms")]
     assert "(off at 40%)" in next(row.text for row in b._system if row.label == "UPS")
     ask.side_effect = helperclient.Error("secret details")
     asyncio.run(b.collect())
     assert "off at" not in next(row.text for row in b._system if row.label == "UPS")
     assert "secret details" not in caplog.text
     b.cfg.helper = None
-    assert asyncio.run(b._read_ups_shutdown()) == {}
+    assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
     b.cfg.helper, b.cfg.ups = settings, ""
-    assert asyncio.run(b._read_ups_shutdown()) == {}
+    assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
+
+
+def test_shutdown_request_logs_reason_changes_and_recovery_without_secret_details(tmp_path, monkeypatch, caplog):
+    settings = helperclient.Settings("/run/helper.sock", "TEST_HELPER_KEY")
+    b = make_bot(tmp_path, helper=settings, ups="unit@nut")
+    ask = AsyncMock(side_effect=helperclient.Error("secret details", reason="timeout"))
+    monkeypatch.setattr(helperclient, "request", ask)
+    caplog.set_level(logging.INFO, logger="shazzzbot")
+    caplog.clear()
+    for _ in range(2):
+        assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
+    assert caplog.messages == ["helper ups_shutdown request failed: timeout"]
+    ask.side_effect = helperclient.Error("secret path", reason="unreachable")
+    assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
+    assert caplog.messages[-1] == "helper ups_shutdown request failed: unreachable"
+    ask.side_effect = None
+    ask.return_value = {"mode": "batt_level", "value": 40}
+    for _ in range(2):
+        assert asyncio.run(panelwork._read_ups_shutdown(b)) == ask.return_value
+    assert caplog.messages.count("helper ups_shutdown request recovered") == 1
+    assert b._ups_shutdown_error is None
+    assert "secret" not in caplog.text
+    ask.side_effect = helperclient.Error("secret details", reason="timeout")
+    assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
+    assert caplog.messages.count("helper ups_shutdown request failed: timeout") == 2
+    b.cfg.ups = ""
+    assert asyncio.run(panelwork._read_ups_shutdown(b)) == {}
+    assert b._ups_shutdown_error is None

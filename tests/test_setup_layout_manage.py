@@ -63,21 +63,57 @@ def test_source_pack_and_rollback_dispatch_convert_only_paths(monkeypatch):
     assert calls[-1] == ("pack", (Path("/private/source"),
                                    Path("/tmp/shazzzbot-helper/source.pack"), "a" * 40, "origin"))
     manage.manage(["layout-rollback-compose", "/private", "/private/compose.yaml", "verified-image"])
-    assert calls[-1] == ("rollback", (Path("/private"), Path("/private/compose.yaml"), "verified-image"))
+    assert calls[-1] == ("rollback", (Path("/private"), Path("/private/compose.yaml"), "verified-image", ""))
+    manage.manage(["layout-rollback-compose", "/private", "/private/compose.yaml", "verified-image", "proxy-image"])
+    assert calls[-1] == ("rollback", (Path("/private"), Path("/private/compose.yaml"), "verified-image",
+                                      "proxy-image"))
+    with pytest.raises(ValueError, match=r"^invalid Compose rollback arguments$"):
+        manage.manage(["layout-rollback-compose", "/private", "/private/compose.yaml", "a", "b", "c"])
+    assert len(calls) == 3
+
+
+def test_bound_rollback_dispatch_passes_the_recorded_ports(monkeypatch):
+    from tools import setup_journal
+
+    calls = []
+    raw = '[["","8443",8443,"tcp"]]'
+    monkeypatch.setattr(manage, "read_safe", lambda path, private: b"journal")
+    monkeypatch.setattr(setup_journal, "parse", lambda data, txn: {"txn": txn})
+    monkeypatch.setattr(manage, "_check_launch_record", lambda path, txn, value: {
+        "services": {"relay": {"ports": raw}, "docker-proxy": None}})
+    monkeypatch.setattr(layout, "rollback_compose", lambda *args, **kwargs: calls.append((args, kwargs)))
+    manage.manage(["layout-rollback-compose", "/private", "/private/compose.yaml", "image", "", "txn",
+                   "/private/journal"])
+    assert calls == [((Path("/private"), Path("/private/compose.yaml"), "image", ""),
+                      {"txn": "txn", "ports": {"relay": [("", "8443", 8443, "tcp")]}})]
 
 
 def test_compose_dispatch_reads_complete_template_and_bounds_stdin(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(manage, "read_safe", lambda path: calls.append(("read", path)) or b"services:\n")
     monkeypatch.setattr(layout, "context", lambda: {"role": "bot"})
-    monkeypatch.setattr(layout, "compose", lambda *args: calls.append(("compose", args)) or "compiled\n")
+    monkeypatch.setattr(layout, "render_compose", lambda *args: calls.append(("compose", args)) or "compiled\n")
     manage.manage(["layout-compose", "/private", "/private/template.yaml"])
     assert capsys.readouterr().out == "compiled\n"
-    assert calls == [("read", Path("/private/template.yaml")), ("compose", ("services:\n", {"role": "bot"}))]
+    assert calls == [("read", Path("/private/template.yaml")),
+                     ("compose", ("services:\n", {"role": "bot"}, Path("/private"), None))]
     monkeypatch.setattr(sys, "stdin", io.StringIO("x" * (manage.artifacts.MAX_SOURCE + 2)))
     manage.manage(["layout-compose-input", "/private"])
     assert capsys.readouterr().out == "compiled\n"
-    assert calls[-1] == ("compose", ("x" * (manage.artifacts.MAX_SOURCE + 1), {"role": "bot"}))
+    assert calls[-1] == ("compose", ("x" * (manage.artifacts.MAX_SOURCE + 1), {"role": "bot"}, Path("/private"), None))
+
+
+def test_bot_mounts_dispatch_reads_only_the_trusted_config(monkeypatch, capsys, api_mode):
+    calls = []
+
+    def read(path, *, private):
+        calls.append((path, private))
+        return b'[host]\nsource = "api"\n[helper]\nsocket = "/run/shazzzbot-helper/helper.sock"\n'
+
+    monkeypatch.setattr(layout, "read_safe", read)
+    manage.manage(["bot-mounts", "/private/config.toml"])
+    assert calls == [(Path("/private/config.toml"), True)]
+    assert capsys.readouterr().out == "api-helper\n"
 
 
 @pytest.mark.parametrize("active", ["0", "1"])
@@ -92,18 +128,47 @@ def test_helper_identity_dispatch_is_a_pure_payload_from_verified_paths(monkeypa
 
 
 def test_hook_text_and_active_dispatch(tmp_path, monkeypatch, capsys):
+    from tests.test_helper_support import archive_bytes
+    from tools import setup_files, setup_helper_only
+
     calls = []
     source = tmp_path / "staged-entry.py"
     source.write_bytes(b"verified platform entry")
     source.chmod(0o600)
+    setup_files.write_safe(tmp_path / "helper.pyz", archive_bytes())
+    monkeypatch.setattr(setup_helper_only, "approved", lambda *_: b"config")
     monkeypatch.setattr(setup_schedule, "hook_text", lambda *args: calls.append(args) or b"hook")
     monkeypatch.setattr(setup_schedule, "active", lambda path: calls.append((path,)) or True)
     manage.manage(["launcher-text", "/mnt/pool/appdata/H", "/boot/user.scripts/script", str(source)])
     assert capsys.readouterr().out == "hook"
-    assert calls[-1] == (Path("/mnt/pool/appdata/H"), Path("/boot/user.scripts/script"), b"verified platform entry")
+    assert calls[-1] == (Path("/mnt/pool/appdata/H"), Path("/boot/user.scripts/script"), b"verified platform entry",
+                         [hashlib.sha256((tmp_path / "helper.pyz").read_bytes()).hexdigest()],
+                         hashlib.sha256(b"config").hexdigest())
     manage.manage(["hook-active", "/boot/user.scripts"])
     assert capsys.readouterr().out == "1\n"
     assert calls[-1] == (Path("/boot/user.scripts"),)
+
+
+@pytest.mark.parametrize(("body", "expected"), [(b"TRUST_FORMAT = 1\n", "native"), (b"#!/bin/bash\n", "released"),
+                                                (None, "native")], ids=["declared", "released", "missing"])
+def test_hook_active_follows_the_launcher_the_hook_declares(monkeypatch, capsys, body, expected):
+    from tools import setup_helper_legacy
+
+    def read_hook(path):
+        if body is None:
+            raise FileNotFoundError(path)
+        return body
+
+    monkeypatch.setattr(footprint, "read_hook", read_hook)
+    monkeypatch.setattr(setup_schedule, "active", lambda path: print("native", path) or False)
+    monkeypatch.setattr(setup_helper_legacy, "released_active",
+                        lambda home, path: print("released", home, path) or True)
+    manage.manage(["hook-active", "/boot/hook", "/mnt/pool/appdata/H"])
+    lines = capsys.readouterr().out.split("\n")
+    assert lines[0].split()[0] == expected
+    assert lines[1] == ("1" if expected == "released" else "0")
+    if expected == "released":
+        assert lines[0] == "released /mnt/pool/appdata/H /boot/hook"
 
 
 def test_private_configuration_drift_is_detected_before_deployment(tmp_path, monkeypatch):

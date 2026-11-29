@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from shazzzbot import discordlog, panel, previewcfg
-from shazzzbot.glyphs import GREEN, OK
+from shazzzbot.glyphs import OK
 
 BASE = previewcfg.BASE
 LIVE = ('# my server\nguild_id = 1\norder = [\n  "system",\n  "disks",\n]\n\n[system]\ntitle = "Old"\n\n'
@@ -36,6 +36,19 @@ def test_subset_keeps_only_the_display_settings():
     assert previewcfg.subset('[services]\nignore = ["x"]\n') == ""
 
 
+def test_preview_keeps_unraid_source_settings_in_the_base_config(monkeypatch, api_mode):
+    monkeypatch.delenv("UNRAID_API_KEY", raising=False)
+    base = BASE + '\n[host]\nsource = "api"\n\n[unraid_api]\nurl = "https://unraid.example"\n'
+    assert previewcfg.subset(base) == ""
+    for text in ('[host]\nsource = "files"\n', '[unraid_api]\nurl = "https://other.example"\n'):
+        diagnostics, cfg = previewcfg.check(text, base)
+        assert cfg is None and diagnostics[0]["severity"] == "error"
+    diagnostics, cfg = previewcfg.check('timezone = "UTC"\n', base)
+    assert diagnostics == [] and cfg.host_source == "api" and cfg.unraid_api_url == "https://unraid.example"
+    updated = previewcfg.splice(base, {"timezone": "UTC"})
+    assert "[host]\nsource = \"api\"\n\n[unraid_api]\nurl = \"https://unraid.example\"\n" in updated
+
+
 def test_schema_editor_fields_preserve_the_existing_write_boundary():
     assert set(previewcfg.KEYS) == {"system", "timezone", "green_ok", "order", "thresholds", "tasks", "services",
                                   "render"}
@@ -43,7 +56,7 @@ def test_schema_editor_fields_preserve_the_existing_write_boundary():
     assert previewcfg.LEAVES == {"services": ("columns",)}
     assert set(previewcfg.ATTRS) == {"timezone", "green_ok", "order", "thresholds", "tasks", "render", "title",
                                    "subtitle", "tasks_shown", "tasks_ignore", "tasks_rename", "service_columns"}
-    assert previewcfg.SECRETS >= {"password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "RELAY_KEY"}
+    assert previewcfg.SECRETS >= {"password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "SPEEDTEST_KEY", "RELAY"}
 
 
 def test_splice_replaces_display_settings_and_keeps_the_rest():
@@ -166,28 +179,27 @@ def test_diagnostics_fall_back_to_the_first_line():
     assert previewcfg._where("", "no match") == (1, 1)
     assert previewcfg._where("a = 1\n", "thresholds.temp is wrong") == (1, 6)
     assert previewcfg._where("[thresholds]\ntemp = 1\n", "thresholds.temp is wrong") == (2, 9)
-    d = previewcfg._diag("abc\n", "m", line=1, col=2)
+    d = previewcfg.diag("abc\n", "m", line=1, col=2)
     assert (d["line"], d["col"], d["end_col"]) == (1, 2, 4)
 
 
 def test_apply_updates_a_running_bot():
     _, cfg = previewcfg.check('timezone = "America/Los_Angeles"\ngreen_ok = true\n[system]\ntitle = "T"\n'
                               '[render]\nsystem = "text"\ndisks = "embed"\n', BASE)
-    boards = [SimpleNamespace(render={}), SimpleNamespace(render={})]
+    boards = [SimpleNamespace(render={}, messages=[]), SimpleNamespace(render={}, messages=[])]
     outputs = [SimpleNamespace(render={"disks": "image"}), SimpleNamespace(render={})]
+    cfg.outputs.append(cfg.outputs[0])
     bot = SimpleNamespace(cfg=SimpleNamespace(outputs=outputs), boards=boards, tz=None,
                           rate_budget=discordlog.Budget())
     for _ in range(3):
         bot.rate_budget.auth.finish(bot.rate_budget.auth.begin("/channels/2/messages"), 403)
     assert bot.rate_budget.auth.blocked(2)
-    try:
-        previewcfg.apply(bot, cfg)
-        assert bot.cfg.title == "T" and str(bot.tz) == "America/Los_Angeles" and panel.SLOT[0] == GREEN
-        assert not bot.rate_budget.auth.blocked(2)
-        assert [b.render for b in boards] == [{"system": "text", "disks": "image"},
-                                              {"system": "text", "disks": "embed"}]
-    finally:
-        panel.use_ok_glyph(OK)
+    previewcfg.apply(bot, cfg)
+    assert bot.cfg.title == "T" and str(bot.tz) == "America/Los_Angeles" and bot.cfg.green_ok
+    assert panel.slot(panel.FINE) == OK
+    assert not bot.rate_budget.auth.blocked(2)
+    assert [b.render for b in boards] == [{"system": "text", "disks": "image"},
+                                          {"system": "text", "disks": "embed"}]
 
 
 @pytest.mark.parametrize("mode", [0o640, 0o666])
@@ -267,20 +279,20 @@ def test_stale_secret_sentinel_does_not_create_a_missing_stored_password(old):
 def test_schema_secrets_are_redacted_inside_arbitrarily_nested_lists_before_container_recursion():
     secret = "private-fixture-value"
     old = {"records": [{"password_hash": secret, "children": [{"DISCORD_TOKEN": secret},
-                                                              [{"RELAY_KEY": secret}, "visible"]]},
+                                                              [{"RELAY": secret}, "visible"]]},
                        {"JELLYFIN_KEY": {"inner": [secret]}}, {"password_hash": [secret]}],
-           "empty": [{"password_hash": "", "DISCORD_TOKEN": None, "JELLYFIN_KEY": [], "RELAY_KEY": {}}]}
+           "empty": [{"password_hash": "", "DISCORD_TOKEN": None, "JELLYFIN_KEY": [], "RELAY": {}}]}
     shown = previewcfg.mask(old)
     assert secret not in repr(shown)
     assert shown == {"records": [{"password_hash": previewcfg.SENTINEL,
                                   "children": [{"DISCORD_TOKEN": previewcfg.SENTINEL},
-                                               [{"RELAY_KEY": previewcfg.SENTINEL}, "visible"]]},
+                                               [{"RELAY": previewcfg.SENTINEL}, "visible"]]},
                                 {"JELLYFIN_KEY": previewcfg.SENTINEL}, {"password_hash": previewcfg.SENTINEL}],
-                     "empty": [{"password_hash": "", "DISCORD_TOKEN": "", "JELLYFIN_KEY": "", "RELAY_KEY": ""}]}
+                     "empty": [{"password_hash": "", "DISCORD_TOKEN": "", "JELLYFIN_KEY": "", "RELAY": ""}]}
     assert old["records"][0]["password_hash"] == secret
 
 
-@pytest.mark.parametrize("name", ["password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "RELAY_KEY"])
+@pytest.mark.parametrize("name", ["password_hash", "DISCORD_TOKEN", "JELLYFIN_KEY", "RELAY"])
 def test_schema_sensitive_fields_keep_existing_sentinel_semantics(name):
     old = {"nested": {name: "stored-fixture"}}
     assert previewcfg.unmask(previewcfg.mask(old), old) == old

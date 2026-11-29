@@ -23,7 +23,7 @@ def test_running_task_colour_is_shared_by_every_view_and_does_not_create_alerts(
         last = {"light": 3601}
     elif trigger == "parity":
         data["running"] = {}
-        array = Array("host", "7", "STARTED", False, Parity("check", True, False, 5, 0, int(ts) - 60, 0, 0, 0))
+        array = Array("host", "7", "STARTED", False, Parity("check P", True, False, 5, 0, int(ts) - 60, 0, 0, 0))
         last = {"Parity check": 7200}
     elif trigger == "file_integrity":
         data["running"] = {}
@@ -165,7 +165,7 @@ def test_helper_client_refuses_invalid_task_kind_metadata(kinds, monkeypatch):
 
     monkeypatch.setattr(helperclient.time, "time", lambda: 100)
     data = {"generated": 100, "jobs": [], "smart": [], "os_update": "", "running": {"light": 99},
-            "finished": {}, "durations": {}, "kinds": kinds}
+            "finished": {}, "durations": {}, "kinds": kinds, "integrity": {"complete": True, "disks": []}}
     with pytest.raises(helperclient.Error, match="task kinds"):
         helperclient.tasks_data(data)
     data["kinds"] = {"light": "appdata_backup_script"}

@@ -15,8 +15,7 @@ from typing import Any
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from . import config, panel, schema, schemaview
-from .glyphs import GREEN, OK
+from . import config, schema, schemaview
 from .helper import formats
 
 KEYS = schemaview.editable()
@@ -27,7 +26,8 @@ ATTRS = (*(k for k in KEYS if k in config.Config.__dataclass_fields__ and k not 
 MAX_TEXT = 32768
 SENTINEL = "#####SET#####"
 SECRETS = schemaview.sensitive()
-BASE = "config_format = 1\nguild_id = 1\n\n[[outputs]]\nchannel = 2\n"  # the minimum the loader accepts, for previews
+# The minimum the loader accepts, for previews.
+BASE = f"config_format = {schema.default('config', 'config_format')}\nguild_id = 1\n\n[[outputs]]\nchannel = 2\n"
 _BARE = re.compile(r"[A-Za-z0-9_-]+")
 _HEADER = re.compile(r"\s*\[\[?\s*([A-Za-z0-9_-]+)[^\]]*\]\]?\s*(#.*)?$")
 _ASSIGN = re.compile(r"\s*([A-Za-z0-9_-]+)\s*[.=]")
@@ -72,10 +72,14 @@ def subset(text: str) -> str:
     return dumps(mask(_editable(tomllib.loads(text)))).lstrip("\n")
 
 
+def _secret(name: str) -> bool:
+    return name in SECRETS or "RELAY" in SECRETS and re.fullmatch(r"RELAY_[0-9]+", name) is not None
+
+
 def mask(values: Any) -> Any:
     """values with each secret shown as SENTINEL when set and blank when not; the real value never leaves."""
     if isinstance(values, dict):
-        return {k: (SENTINEL if v else "") if k in SECRETS else mask(v) for k, v in values.items()}
+        return {k: (SENTINEL if v else "") if _secret(k) else mask(v) for k, v in values.items()}
     if isinstance(values, list):
         return [mask(value) for value in values]
     return values
@@ -87,7 +91,7 @@ def unmask(new: dict, old: dict) -> dict:
     for k, v in new.items():
         if isinstance(v, dict):
             out[k] = unmask(v, old[k] if isinstance(old.get(k), dict) else {})
-        elif k not in SECRETS:
+        elif not _secret(k):
             out[k] = v
         elif v == SENTINEL:
             if k in old:
@@ -176,7 +180,7 @@ def _where(text: str, message: str) -> tuple[int, int]:
     return 1, len(lines[0]) + 1
 
 
-def _diag(text: str, message: str, severity: str = "error", line: int = 0, col: int = 1) -> dict:
+def diag(text: str, message: str, severity: str = "error", line: int = 0, col: int = 1) -> dict:
     lines = text.splitlines()
     end = (len(lines[line - 1]) + 1 if line <= len(lines) else 1) if line else 0
     if not line:
@@ -216,15 +220,15 @@ def _token() -> Iterator[None]:
 def check(text: str, base: str) -> tuple[list[dict], config.Config | None]:
     """Diagnostics for the edited settings merged into base, from tomllib and config.load; the Config when valid."""
     if len(text) > MAX_TEXT:
-        return [_diag(text, f"the settings are over {MAX_TEXT} characters", line=1)], None
+        return [diag(text, f"the settings are over {MAX_TEXT} characters", line=1)], None
     try:
         values = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        return [_diag(text, e.msg, line=e.lineno or 1, col=e.colno or 1)], None
-    out = [_diag(text, _unknown(k), line=_where(text, k)[0]) for k in values if k not in KEYS]
-    out += [_diag(text, f"{k}.{n} cannot be edited here; change it in config.toml", line=_where(text, n)[0])
+        return [diag(text, e.msg, line=e.lineno or 1, col=e.colno or 1)], None
+    out = [diag(text, _unknown(k), line=_where(text, k)[0]) for k in values if k not in KEYS]
+    out += [diag(text, f"{k}.{n} cannot be edited here; change it in config.toml", line=_where(text, n)[0])
             for k, names in LEAVES.items() if isinstance(values.get(k), dict) for n in values[k] if n not in names]
-    out += [_diag(text, f"{k} must be a table", line=_where(text, k)[0])
+    out += [diag(text, f"{k} must be a table", line=_where(text, k)[0])
             for k in LEAVES if k in values and not isinstance(values[k], dict)]
     if out:
         return out, None
@@ -232,7 +236,7 @@ def check(text: str, base: str) -> tuple[list[dict], config.Config | None]:
         values = unmask(values, tomllib.loads(base))
         merged = splice(base, values)
     except ValueError as e:
-        return [_diag(text, str(e), line=1)], None
+        return [diag(text, str(e), line=1)], None
     fd, path = tempfile.mkstemp(suffix=".toml")
     handler = _Warnings()
     log.addHandler(handler)
@@ -242,15 +246,15 @@ def check(text: str, base: str) -> tuple[list[dict], config.Config | None]:
         with _token():
             cfg = config.load(path)
     except formats.FormatError as e:
-        return [_diag(text, str(e), line=1)], None
+        return [diag(text, str(e), line=1)], None
     except SystemExit as e:
         lines = (msg.strip().removeprefix(path + ":").removeprefix(path + ".").strip()
                  for msg in str(e.code).split("\n"))
-        return [_diag(text, msg) for msg in lines if msg], None
+        return [diag(text, msg) for msg in lines if msg], None
     finally:
         log.removeHandler(handler)
         os.unlink(path)
-    return [_diag(text, msg, "warning") for msg in handler.messages], cfg
+    return [diag(text, msg, "warning") for msg in handler.messages], cfg
 
 
 def apply(bot: Any, cfg: config.Config) -> None:
@@ -259,10 +263,13 @@ def apply(bot: Any, cfg: config.Config) -> None:
         # Attribute names come only from the fixed display-setting allowlist. reviewed 2026-11
         # bearer:disable python_lang_code_injection
         setattr(bot.cfg, k, getattr(cfg, k))
-    for board, output in zip(bot.boards, bot.cfg.outputs):
-        board.render = {**cfg.render, **output.render}
+    for board, output, effective in zip(bot.boards, bot.cfg.outputs, cfg.outputs):
+        output.sections = effective.sections
+        for message in [board, *board.messages]:
+            message.render = {**cfg.render, **output.render}
+            message.sections = effective.sections
+            message.image_wanted, message.edit_slot = True, None
     bot.tz = ZoneInfo(cfg.timezone)
-    panel.use_ok_glyph(GREEN if cfg.green_ok else OK)
     bot.rate_budget.auth.reset()
 
 

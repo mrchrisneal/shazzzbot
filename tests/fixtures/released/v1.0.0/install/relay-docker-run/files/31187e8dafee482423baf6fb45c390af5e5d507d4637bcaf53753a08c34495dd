@@ -1,0 +1,1 @@
+{"mounts": [{"Type": "bind", "Source": "/capture/install/relay-docker-run/app/data", "Destination": "/data", "RW": true}], "env": []}

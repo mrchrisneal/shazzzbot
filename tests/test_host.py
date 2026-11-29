@@ -1,3 +1,5 @@
+import pytest
+
 from shazzzbot.host import _PAGE, _TICK, Host
 
 CID = "a" * 64
@@ -46,6 +48,11 @@ def test_two_polls(tmp_path):
     assert round(s.cpu_pct) == 20 and round(s.iowait_pct) == 20
     assert [round(c) for c in s.cpu_cores] == [20, 20]
     assert s.load == (1.0, 2.0, 3.0) and s.net_rx_mbps > 0
+    assert (first.net_rx_bytes, s.net_rx_bytes, s.net_tx_bytes) == (0, 1000, 1000)
+    assert Host(str(tmp_path)).poll().net_rx_bytes == 1000
+    _tree(tmp_path, [10, 0, 10, 60, 20, 0, 0, 0], 10, _TICK)
+    reset = h.poll()
+    assert (reset.net_rx_mbps, reset.net_tx_mbps, reset.net_rx_bytes) == (0, 0, 10)
     assert [n for n, _ in s.top_ram] == [
         "VM: Harbor", "LXC: pihole", "*Parity/array I/O", "kworker", "VM: Win-11", "plex", "init"]
     assert dict(s.top_ram)["plex"] == 5.0
@@ -74,3 +81,66 @@ def test_edges_new_devices_vanished_procs_and_sensors(tmp_path):
     s = h.poll()
     assert s.net_speed_mbps == 2500.0 and list(s.disk_io) == ["sda"]
     assert "newcomer" in dict(s.top_ram) and "plex" in dict(s.top_ram)
+
+
+def test_poll_logs_first_and_later_samples_with_a_quoted_interface(tmp_path, caplog):
+    import logging
+
+    _tree(tmp_path, [0] * 8, 0, 0)
+    (tmp_path / "proc/1/net/route").write_text("Iface Destination\nbr\x1b[31m0 00000000 x\n")
+    h = Host(str(tmp_path))
+    with caplog.at_level(logging.DEBUG, "shazzzbot.host"):
+        h.poll()
+        h.poll()
+    first, later = (r.getMessage() for r in caplog.records)
+    assert first.startswith("host poll: first sample in ")
+    assert first.endswith(f"interface 'br\\x1b[31m0', {len(PROCS)} processes")
+    assert later.startswith("host poll in ") and "interface 'br\\x1b[31m0'" in later and later.endswith("1 disks")
+
+
+@pytest.mark.parametrize("cmdline, owner", [
+    ("btrfs\0scrub\0start\0-B\0/mnt/cache\0", "btrfs scrub"),
+    ("/sbin/btrfs\0balance\0start\0-dusage=50\0/mnt/cache\0", "btrfs balance"),
+    ("btrfs\0scrub\0status\0/mnt/cache\0", "btrfs"),
+    ("btrfs\0filesystem\0show\0", "btrfs"),
+    ("btrfs\0-q\0scrub\0start\0/mnt/cache\0", "btrfs scrub"),
+    ("btrfs\0--format\0json\0scrub\0start\0/mnt/cache\0", "btrfs scrub"),
+    ("btrfs\0", "btrfs"),
+    (None, "btrfs")])
+def test_btrfs_owner_names_only_a_running_scrub_or_balance(tmp_path, cmdline, owner):
+    d = tmp_path / "proc" / "7"
+    d.mkdir(parents=True)
+    (d / "cgroup").write_text("0::/\n")
+    if cmdline is not None:
+        (d / "cmdline").write_text(cmdline)
+    assert Host(str(tmp_path))._owner("7", "btrfs") == owner
+
+
+@pytest.mark.parametrize("reset", ["read", "write", "busy"])
+def test_a_disk_counter_reset_is_unmeasured_for_one_sample_then_recovers(tmp_path, reset):
+    _tree(tmp_path, [0] * 8, 0, 0)
+    host = Host(str(tmp_path))
+    host.poll()
+    values = {"read": 100, "write": 200, "busy": 500}
+    values[reset] = 0
+    text = f"8 0 sda 0 0 {values['read']} 0 0 0 {values['write']} 0 0 {values['busy']} 0\n"
+    (tmp_path / "proc/diskstats").write_text(text)
+    snapshot = host.poll()
+    assert snapshot.disk_io == {} and snapshot.disk_io_unmeasured == ["sda"]
+    assert snapshot.disk_read_mbs == snapshot.disk_write_mbs == snapshot.disk_util_pct == 0
+    _tree(tmp_path, [0] * 8, 0, 0)
+    recovered = host.poll()
+    assert "sda" in recovered.disk_io and not recovered.disk_io_unmeasured
+    assert all(v >= 0 for v in recovered.disk_io["sda"])
+
+
+def test_a_reset_does_not_publish_a_partial_host_total_from_the_remaining_devices(tmp_path):
+    _tree(tmp_path, [0] * 8, 0, 0)
+    stats = tmp_path / "proc/diskstats"
+    stats.write_text(stats.read_text() + "8 16 sdb 0 0 100 0 0 0 200 0 0 500 0\n")
+    host = Host(str(tmp_path))
+    host.poll()
+    stats.write_text("8 0 sda 0 0 0 0 0 0 200 0 0 500 0\n8 16 sdb 0 0 200 0 0 0 400 0 0 750 0\n")
+    snapshot = host.poll()
+    assert snapshot.disk_io_unmeasured == ["sda"] and snapshot.disk_io["sdb"][0] > 0
+    assert snapshot.disk_read_mbs == snapshot.disk_write_mbs == snapshot.disk_util_pct == 0

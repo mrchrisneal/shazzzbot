@@ -1,5 +1,5 @@
 # Install with setup.sh --role relay; runtime files belong in private storage.
-# The first start logs RELAY_URL, RELAY_KEY and RELAY_FINGERPRINT for the bot's .env.
+# Setup prints one secret RELAY pairing line for the bot's .env.
 name: shazzzbot_relay
 services:
   relay:
@@ -8,9 +8,13 @@ services:
     labels: {org.shazzzbot.install: "${SHAZZZBOT_INSTALL_ID:?run setup.sh}"}
     environment:
       SHAZZZBOT_ROLE: relay
+      SHAZZZBOT_DATA_GENERATION: ""
+      HEARTBEAT: ${HEARTBEAT:-/data/heartbeat}
+      RELAY_DIR: ${RELAY_DIR:-/data}
       RELAY_ALLOW: ${RELAY_ALLOW:?set RELAY_ALLOW to the names this relay may probe}
       # Extra bot API keys, separated by spaces; make each with 'openssl rand -hex 16'.
       RELAY_KEYS: ${RELAY_KEYS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "${RELAY_BIND:-0.0.0.0}:8443:8443"
     read_only: true
@@ -23,7 +27,11 @@ services:
       driver: json-file
       options: {max-size: 10m, max-file: "3"}
     volumes:
-      - ./data:/data
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
     restart: unless-stopped
 networks:
   default:

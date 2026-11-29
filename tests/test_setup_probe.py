@@ -14,7 +14,7 @@ import pytest
 
 from tools import setup_probe as P
 
-KEYS = {"host_ip", "timezone", "containers", "netdata", "jellyfin", "ups"}
+KEYS = {"host_ip", "timezone", "containers", "netdata", "jellyfin", "ups", "webgui", "ca", "docker_gid"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -247,6 +247,62 @@ def test_netdata(web, monkeypatch):
     assert P.netdata("192.0.2.5") is None
 
 
+@pytest.mark.parametrize("mode,port,ssl,want", [
+    ("no", "80", "443", "http://192.0.2.5"),
+    ("yes", "80", "443", "https://192.0.2.5"),
+    ("no", "8080", "443", "http://192.0.2.5:8080"),
+    ("yes", "80", "8443", "https://192.0.2.5:8443"),
+    ("auto", "80", "443", None), ("strict", "80", "443", None), ("junk", "80", "443", None),
+    ("no", "0", "443", None), ("no", "65536", "443", None), ("no", "abc", "443", None),
+    ("yes", "80", "-1", None), ("yes", "80", "", None), ("yes", "80", "1" * 100, None),
+])
+def test_webgui(tmp_path, monkeypatch, mode, port, ssl, want):
+    write_ini(tmp_path, monkeypatch, "var.ini", f'USE_SSL="{mode}"\nPORT="{port}"\nPORTSSL="{ssl}"\n')
+    assert P.webgui("192.0.2.5") == want
+
+
+@pytest.mark.parametrize("text", [None, b"\xff", 'USE_SSL=no\nPORT="80"', 'USE_SSL="no"\nPORT=80',
+                                  'USE_SSL="no"\nPORT="80" # comment'])
+def test_webgui_requires_strict_quoted_lines(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(P, "EMHTTP", tmp_path)
+    if text is not None:
+        write_ini(tmp_path, monkeypatch, "var.ini", text)
+    assert P.webgui("192.0.2.5") is None
+
+
+def test_webgui_rejects_missing_or_bad_ip_and_large_file(tmp_path, monkeypatch):
+    write_ini(tmp_path, monkeypatch, "var.ini", 'USE_SSL="no"\nPORT="80"\n')
+    assert P.webgui(None) is None
+    assert P.webgui("bad") is None
+    monkeypatch.setattr(P, "MAX_RUN", 3)
+    assert P.webgui("192.0.2.5") is None
+
+
+@pytest.mark.parametrize("text,want", [(None, None), ("other:x:1:\n", None),
+                                      ("docker:x:281:root\n", "281"), ("docker:x:0:\n", "0"),
+                                      ("docker:x:abc:\n", None), ("docker:x:-1:\n", None),
+                                      ("docker:x:12\n", None), ("docker:x:12;echo bad:\n", None)])
+def test_docker_gid(tmp_path, monkeypatch, text, want):
+    path = tmp_path / "group"
+    monkeypatch.setattr(P, "GROUP", path)
+    if text is not None:
+        path.write_text(text)
+    assert P.docker_gid() == want
+
+
+def test_ca_requires_a_regular_file(tmp_path, monkeypatch):
+    path = tmp_path / "Apps.page"
+    monkeypatch.setattr(P, "CA_PAGE", path)
+    monkeypatch.setattr(P, "host_ip", lambda: None)
+    monkeypatch.setattr(P, "containers", lambda _ip: None)
+    assert P.probe()["ca"] is False
+    path.mkdir()
+    assert P.probe()["ca"] is False
+    path.rmdir()
+    path.write_text("Apps")
+    assert P.probe()["ca"] is True
+
+
 def test_jellyfin(web, monkeypatch):
     other = {"name": "x", "image": "nextcloud", "webui": ""}
     assert P.jellyfin([other], "198.51.100.2") is None
@@ -293,6 +349,8 @@ def test_main_contract(monkeypatch):
     monkeypatch.setattr(P, "netdata", lambda ip: f"http://{ip}:19999")
     monkeypatch.setattr(P, "jellyfin", lambda rows, ip: f"http://{ip}:8096")
     monkeypatch.setattr(P, "ups", lambda ip: [f"ups@{ip}:3493"])
+    monkeypatch.setattr(P, "webgui", lambda ip: f"https://{ip}")
+    monkeypatch.setattr(P, "docker_gid", lambda: "281")
     out = io.StringIO()
     with redirect_stdout(out):
         assert P.main() == 0
@@ -302,13 +360,13 @@ def test_main_contract(monkeypatch):
 
 
 def test_main_omits_unknown(monkeypatch):
-    for name in ("host_ip", "timezone"):
+    for name in ("host_ip", "timezone", "docker_gid"):
         monkeypatch.setattr(P, name, lambda: None)
-    for name in ("containers", "netdata", "ups"):
+    for name in ("containers", "netdata", "ups", "webgui"):
         monkeypatch.setattr(P, name, lambda _ip: None)
     rows: list[object] = []
     monkeypatch.setattr(P, "jellyfin", recorder(rows, None))
-    assert P.probe() == {}
+    assert P.probe() == {"ca": False}
     assert rows == [[]]
 
 

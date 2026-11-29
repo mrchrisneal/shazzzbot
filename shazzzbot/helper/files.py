@@ -48,7 +48,8 @@ class SourceError(ValueError):
     pass
 
 
-def _walk(fd: int, parts: tuple[str, ...], directory: bool, follow: bool, *, ancestors: bool = False) -> int:
+def _walk(fd: int, parts: tuple[str, ...], directory: bool, follow: bool, *, ancestors: bool = False,
+          sticky_root: bool = False) -> int:
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     pending, links = deque(parts), 0
     try:
@@ -74,13 +75,16 @@ def _walk(fd: int, parts: tuple[str, ...], directory: bool, follow: bool, *, anc
                 ancestors, links = True, links + 1
                 continue
             try:
-                _trusted(os.fstat(child), is_dir, ancestor=ancestors and bool(pending))
+                info = os.fstat(child)
+                sticky = sticky_root and not pending and stat.S_IMODE(info.st_mode) == 0o1777
+                _trusted(info, is_dir, ancestor=ancestors and bool(pending) or sticky)
             except BaseException:
                 os.close(child)
                 raise
             os.close(fd)
             fd = child
-        _trusted(os.fstat(fd), directory)
+        info = os.fstat(fd)
+        _trusted(info, directory, ancestor=sticky_root and stat.S_IMODE(info.st_mode) == 0o1777)
         return fd
     except BaseException:
         os.close(fd)
@@ -89,21 +93,22 @@ def _walk(fd: int, parts: tuple[str, ...], directory: bool, follow: bool, *, anc
 
 @contextmanager
 def trusted_open(root: Path, parts: tuple[str, ...] = (), *, directory: bool = False,
-                 follow: bool = False) -> Iterator[int]:
+                 follow: bool = False, sticky_root: bool = False) -> Iterator[int]:
     """Verify source ancestors and open descendants, optionally resolving trusted root-managed links."""
     if not root.is_absolute() or ".." in root.parts \
-            or any(not part or part in (".", "..") or "/" in part for part in parts):
+            or any(not part or part in (".", "..") or "/" in part for part in parts) \
+            or sticky_root and (len(parts) > 1 or follow):
         raise ValueError("untrusted root path")
     try:
         fd = _walk(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW), root.parts[1:],
-                   bool(parts) or directory, follow and not parts, ancestors=True)
+                   bool(parts) or directory, follow and not parts, ancestors=True, sticky_root=sticky_root)
     except FileNotFoundError:
         raise
     except (OSError, ValueError) as error:
         raise SourceError("untrusted or unreadable source root") from error
     try:
         if parts:
-            child = _walk(os.dup(fd), parts, directory, follow)
+            child = _walk(os.dup(fd), parts, directory, follow, ancestors=sticky_root)
             try:
                 yield child
             finally:

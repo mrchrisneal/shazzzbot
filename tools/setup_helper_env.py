@@ -4,13 +4,14 @@ import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 from shazzzbot.helper import formats
 from shazzzbot.helper.footprint import WORK
 from tools import setup_transaction as transaction
-from tools.setup_config import dotenv
-from tools.setup_files import helper_home, host_identity, install_identity, read_at, read_safe
+from tools.setup_config import activate_helper, dotenv
+from tools.setup_files import helper_home, host_identity, install_identity, read_at, read_safe, write_safe
 
 
 def managed_env(app: Path) -> bool:
@@ -58,14 +59,58 @@ def updated_env(original: bytes, key: str, socket: str) -> bytes:
     return candidate
 
 
-def candidate_env(app: Path, home: Path, expected: list[int]) -> tuple[bytes, bytes] | None:
-    if not managed_env(app):
-        return None
+def helper_key(home: Path, expected: list[int]) -> str:
     with helper_home(home, expected) as parent:
         raw, _ = read_at(parent, "api.key", private=True)
     key = raw.decode("ascii").strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{32,}", key) is None:
         raise ValueError("invalid helper API key")
+    return key
+
+
+def stage_env(stage: Path, home: Path, *, attach: bool) -> None:
+    expected = json.loads(os.environ.get("SHAZZZBOT_HELPER_INODE", "null"))
+    if expected is None:
+        raise ValueError("helper environment needs a recorded helper directory identity")
+    key = helper_key(home, expected)
+    path = stage / ".env"
+    original = read_safe(path, private=True)
+    candidate = updated_env(original, key, str(WORK / "socket"))
+    old_values, new_values = (dotenv(data.decode()) for data in (original, candidate))
+    for name in ("SHAZZZBOT_HELPER_KEY", "HELPER_SOCKET_DIR"):
+        old_values.pop(name, None)
+        new_values.pop(name, None)
+    if old_values != new_values:
+        raise ValueError("helper setup would change other settings in .env")
+    if attach:
+        config = stage / "config.toml"
+        text = read_safe(config, private=True).decode()
+        before = tomllib.loads(text)
+        if "helper" not in before:
+            if "# [helper]" in text.splitlines():
+                lines = text.splitlines()
+                activate_helper(lines)
+                rendered = "\n".join(lines) + "\n"
+            else:
+                rendered = text + '\n\n[helper]\nsocket = "/run/shazzzbot-helper/helper.sock"\n' \
+                    'key_env = "SHAZZZBOT_HELPER_KEY"\n'
+            after = tomllib.loads(rendered)
+            after.pop("helper")
+            if before != after:
+                raise ValueError("helper setup would change other settings in config.toml")
+            write_safe(config, rendered.encode())
+        else:
+            key_env = before["helper"]["key_env"]
+            if key_env != "SHAZZZBOT_HELPER_KEY" and new_values.get(key_env) != key:
+                raise ValueError("configured helper key environment does not match the installed helper")
+    if original != candidate:
+        write_safe(path, candidate)
+
+
+def candidate_env(app: Path, home: Path, expected: list[int]) -> tuple[bytes, bytes] | None:
+    if not managed_env(app):
+        return None
+    key = helper_key(home, expected)
     original = read_safe(app / ".env", private=True)
     return original, updated_env(original, key, str(WORK / "socket"))
 

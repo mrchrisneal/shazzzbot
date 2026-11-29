@@ -16,9 +16,8 @@ import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
 
-from shazzzbot import discordlog, panel, preview, previewcfg, schemaview
+from shazzzbot import config, configstate, discordlog, preview, previewcfg, schemaview
 from shazzzbot.config import Preview
-from shazzzbot.glyphs import OK
 
 SALT = b"s" * 16
 
@@ -87,9 +86,10 @@ def test_auth_checks_the_scheme_user_and_password_and_caches_good_logins():
         assert not await auth.ok("Basic !!!")
         assert not await auth.ok("Basic " + base64.b64encode(b"\xff").decode())
         assert not await auth.ok("Basic " + base64.b64encode(b"no-colon").decode())
+        assert not await auth.ok("Basic " + chr(0xDCFF), "192.0.2.2")
         assert not await auth.ok(basic("me", "pw", "Bearer"))
-        assert not await auth.ok(basic("you", "pw"))
-        assert not await auth.ok(basic("me", "nope"))
+        assert not await auth.ok(basic("you", "pw"), "192.0.2.2")
+        assert not await auth.ok(basic("me", "nope"), "192.0.2.2")
         assert auth.good == set()
         assert await auth.ok(basic("me", "pw")) and len(auth.good) == 1
         auth.stored = "changed"
@@ -98,6 +98,90 @@ def test_auth_checks_the_scheme_user_and_password_and_caches_good_logins():
         for kind in ("basic", "BASIC", "bASIC", "BaSIC", "BAsIC", "BASiC", "BASIc", "baSIC"):
             assert await auth.ok(basic("me", "pw", kind))
         assert len(auth.good) == 1
+    asyncio.run(go())
+
+
+def test_auth_queue_caps_attempts_and_holds_the_worker_after_cancel(monkeypatch):
+    async def go():
+        auth = preview.Auth("me", quick("pw"))
+        started, release = asyncio.Event(), asyncio.Event()
+        attempts = []
+
+        async def hashing(func, password, stored):
+            attempts.append(password)
+            started.set()
+            await release.wait()
+            return func(password, stored)
+
+        monkeypatch.setattr(preview.asyncio, "to_thread", hashing)
+        address = "192.0.2.1"
+        bad = basic("me", "wrong")
+        first = asyncio.create_task(auth.ok(bad, address))
+        await started.wait()
+        other = [asyncio.create_task(auth.ok(bad, address)) for _ in range(3)]
+        await asyncio.sleep(0)
+        try:
+            assert auth.pending == 4
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            with pytest.raises(preview.web.HTTPTooManyRequests) as error:
+                await auth.ok(bad, address)
+            assert error.value.status == 429 and attempts == ["wrong"]
+        finally:
+            release.set()
+            assert await asyncio.gather(*other) == [False] * 3
+        assert auth.pending == 0 and attempts == ["wrong"] * 4
+        assert await auth.ok(basic("me", "pw"), address)
+
+    asyncio.run(go())
+
+
+def test_concurrent_logins_with_one_header_verify_the_password_once(monkeypatch):
+    async def go():
+        auth = preview.Auth("me", quick("pw"))
+        started, release = asyncio.Event(), asyncio.Event()
+        attempts = []
+
+        async def hashing(func, password, stored):
+            attempts.append(password)
+            started.set()
+            await release.wait()
+            return func(password, stored)
+
+        monkeypatch.setattr(preview.asyncio, "to_thread", hashing)
+        header = basic("me", "pw")
+        first = asyncio.create_task(auth.ok(header, "192.0.2.1"))
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(auth.ok(header, "192.0.2.2"))
+        await asyncio.sleep(0)
+        release.set()
+        assert await first and await second
+        assert attempts == ["pw"]
+
+    asyncio.run(go())
+
+
+def test_auth_failure_rate_is_per_address_bounded_and_expires(monkeypatch):
+    async def go():
+        clock = SimpleNamespace(now=0.0)
+        monkeypatch.setattr(preview, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        monkeypatch.setattr(preview, "AUTH_CLIENTS", 2)
+        auth = preview.Auth("me", quick("pw"))
+        address = "192.0.2.1"
+        for _ in range(preview.AUTH_FAILS):
+            assert not await auth.ok("Basic !!!", address)
+        with pytest.raises(preview.web.HTTPTooManyRequests) as error:
+            await auth.ok(basic("me", "pw"), address)
+        assert int(error.value.headers["Retry-After"]) >= 1
+        assert not await auth.ok("Basic !!!", "192.0.2.2")
+        clock.now = preview.AUTH_WINDOW
+        assert not await auth.ok("Basic !!!", address)
+        assert auth.failures[address][0] == 1
+        assert not await auth.ok("Basic !!!", "192.0.2.3")
+        assert len(auth.failures) == 2
+        assert await auth.ok(basic("me", "pw"), "192.0.2.4")
+
     asyncio.run(go())
 
 
@@ -111,8 +195,9 @@ def site(tmp_path, monkeypatch):
     """Run `call(http, base, bot, path)` against the preview app with login me:pw."""
     conf = tmp_path / "config.toml"
     conf.write_text('config_format = 1\nguild_id = 1\n\n[system]\ntitle = "Old"\n\n[[outputs]]\nchannel = 2\n')
-    bot = SimpleNamespace(cfg=SimpleNamespace(interval=60, outputs=[]), tz=None, rate_budget=discordlog.Budget(),
-                          boards=[])
+    bot = SimpleNamespace(cfg=SimpleNamespace(interval=60, outputs=[config.Output(2)]), tz=None,
+                          rate_budget=discordlog.Budget(),
+                          boards=[], settings=configstate.State(conf.read_text()))
     dumps = []
 
     async def dump(b):
@@ -127,10 +212,7 @@ def site(tmp_path, monkeypatch):
             async with TestServer(application) as srv, \
                     aiohttp.ClientSession(headers={"Authorization": basic("me", "pw")}) as http:
                 return await call(http, str(srv.make_url("")).rstrip("/"))
-        try:
-            return asyncio.run(go())
-        finally:
-            panel.use_ok_glyph(OK)
+        return asyncio.run(go())
     return SimpleNamespace(run=run, conf=conf, bot=bot, dumps=dumps)
 
 
@@ -345,6 +427,45 @@ def test_save_validates_writes_and_applies(site, monkeypatch, caplog):
     assert "Read-only file system" in caplog.text and "Other" not in site.conf.read_text()
 
 
+def test_preview_save_and_overrides_share_one_lock_and_keep_separate_base_values(site):
+    state = site.bot.settings
+    state.path = str(site.conf.with_name("config-overrides.json"))
+
+    async def call(http, base):
+        async with state.lock:
+            pending = asyncio.create_task(put(http, base, {"toml": '[system]\ntitle = "New file title"\n'}))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            state.commit(site.bot, {"system.title": "Override title"})
+        response = await pending
+        async with response:
+            assert response.status == 200
+        assert site.bot.cfg.title == "Override title" and state.revision == 2
+        assert state.values == {"system.title": "Override title"}
+        async with http.get(base + "/api/config") as response:
+            shown = (await response.json())["toml"]
+        assert 'title = "New file title"' in shown and "Override title" not in shown
+        async with state.lock:
+            state.commit(site.bot, {})
+        assert site.bot.cfg.title == "New file title"
+    site.run(call)
+    assert 'title = "New file title"' in site.conf.read_text()
+
+
+def test_preview_rejects_an_effective_candidate_before_writing(site, monkeypatch):
+    def invalid(*args):
+        raise ValueError("invalid effective settings")
+
+    monkeypatch.setattr(configstate, "candidate", invalid)
+
+    async def call(http, base):
+        async with put(http, base, {"toml": '[system]\ntitle = "New"\n'}) as response:
+            assert response.status == 422
+            assert (await response.json())["diagnostics"][0]["message"] == "invalid effective settings"
+    site.run(call)
+    assert "Old" in site.conf.read_text() and site.bot.settings.revision == 0
+
+
 def test_start_serves_only_when_enabled_and_never_stops_the_bot(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, "shazzzbot")
     monkeypatch.setenv("SHAZZZBOT_CONFIG", str(tmp_path / "config.toml"))
@@ -430,7 +551,66 @@ def test_log_secrets_are_collected_when_preview_is_disabled(monkeypatch):
                           relays=[SimpleNamespace(key="relaykeyvalue")], preview=None)
     found = previewlog.secrets_of(cfg)
     assert {"bottokenvalue", "relaykeyvalue", "forgetokenvalue"} <= found
+    monkeypatch.setenv("CHECK_PZ", "checkkeyvalue")
+    cfg.services = [SimpleNamespace(token_env="CHECK_PZ"), SimpleNamespace(token_env="")]
+    assert "checkkeyvalue" in previewlog.secrets_of(cfg)
     assert "tiny" not in found
+
+
+def test_preview_log_scrubs_a_bare_reflected_unraid_api_key(monkeypatch):
+    from shazzzbot import previewlog
+
+    key = "api-" + "fixture-value"
+    monkeypatch.setenv("UNRAID_API_KEY", key)
+    secrets = previewlog.secrets_of(SimpleNamespace())
+    assert key in secrets
+    buffer = previewlog.Buffer(secrets)
+    buffer.handle(logging.makeLogRecord({"msg": "Upstream returned %s", "args": (key,), "levelno": logging.WARNING}))
+    assert buffer.after(0)[0]["message"] == "Upstream returned [redacted]"
+
+
+@pytest.mark.parametrize("value", ["forge-value-fixture", "f.t"])
+def test_preview_log_scrubs_forge_credentials_in_custom_environment_variables(monkeypatch, value):
+    from shazzzbot import previewlog
+
+    monkeypatch.setenv("CUSTOM_FORGE_CREDENTIAL", f"  {value}  ")
+    cfg = SimpleNamespace(forges=[SimpleNamespace(token_env="CUSTOM_FORGE_CREDENTIAL")])
+    buffer = previewlog.Buffer(previewlog.secrets_of(cfg))
+    assert buffer.scrub(f"upstream returned {value}") == "upstream returned [redacted]"
+
+
+@pytest.mark.parametrize(("text", "secret"), [
+    ("Authorization: Bot private-one", "private-one"),
+    ("'Authorization': 'Bot private-two'", "private-two"),
+    (json.dumps({"Authorization": 'MediaBrowser Token="private-three"'}), "private-three"),
+    ("'X-API-KEY': 'private-four'", "private-four"),
+    ('RELAY="private five"', "private five"),
+    ("SHAZZZBOT_HELPER_KEY=private-six", "private-six"),
+])
+def test_log_buffer_uses_shared_credential_rules_without_anonymizing_identity(text, secret):
+    from shazzzbot import previewlog
+
+    identity = "channel=123456789012345678 message=234567890123456789 ip=198.51.100.7"
+    buf = previewlog.Buffer(set())
+    result = buf.scrub(text + "\n" + identity)
+    assert secret not in result
+    assert "[redacted]" in result
+    assert result.endswith(identity)
+
+
+def test_log_buffer_exact_secrets_are_replaced_before_shared_rules():
+    from shazzzbot import previewlog
+
+    secret = "ghp_" + "x" * 36
+    buf = previewlog.Buffer({secret})
+    assert buf.scrub(secret + " " + secret) == "[redacted] [redacted]"
+
+
+def test_log_buffer_redacts_a_whole_credential_containing_a_known_secret():
+    from shazzzbot import previewlog
+
+    buf = previewlog.Buffer({"known"})
+    assert buf.scrub('PASSWORD="known unknown-suffix"') == 'PASSWORD="[redacted]"'
 
 
 def test_log_format_errors_use_the_real_handler_and_do_not_break_later_records(monkeypatch, capsys):

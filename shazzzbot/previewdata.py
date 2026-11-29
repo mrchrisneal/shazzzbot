@@ -11,28 +11,54 @@ import re
 import tempfile
 from array import array
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
-from typing import Any, cast
+from datetime import datetime, tzinfo
+from typing import Any, Self, cast
 from unittest import mock
 from urllib.parse import urlsplit, urlunsplit
 
+import aiohttp
 import discord
 from PIL import Image
 
-from . import board_delivery, config, delivery, helperclient, jobs, panel, previewcfg, sysimage, unraid, view
+from . import (
+    board_delivery,
+    config,
+    delivery,
+    events,
+    helperclient,
+    jobs,
+    panel,
+    panelwork,
+    previewcfg,
+    previewlog,
+    smart,
+    sysimage,
+    tasktimes,
+    unraid,
+    view,
+)
 from . import bot as B
 from .boards import Message
-from .docker import Container, Engine
+from .docker import Container, Docker, Engine
 from .helper import formats
 from .host import Snapshot
 from .services import Result, Service
 from .ups import Reading
 
-FORMAT = 1
+FORMAT = 8
+URL = re.compile(r'''(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s<>"']+''')
+NAMED_MAPS = {("snap", key) for key in ("apps_cpu", "apps_ram", "app_instances", "disk_io")} | {
+    ("apps", key, metric) for key in ("samples", "instances") for metric in ("cpu", "ram")}
+NAMED_MAPS |= {("tasks", key) for key in ("running", "kinds", "durations")}
 MODES: tuple[tuple[str, str | None], ...] = (("text", "text"), ("rich", "embed"), ("image", "image"),
                                              ("default", None))
+
+
+class _ApiReplay(B.Bot):
+    async def collect(self, at: float | None = None) -> list[panel.Section]:
+        return await panelwork.collect(self, at, display_api=True)
 
 
 class Clock:
@@ -49,9 +75,19 @@ class Clock:
 def frozen(clock: Clock) -> type[datetime]:
     class Frozen(datetime):
         @classmethod
-        def now(cls, tz=None):  # type: ignore[override]
-            return datetime.fromtimestamp(clock.t, tz)
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(clock.t, tz)
     return Frozen
+
+
+class OfflineDocker(Docker):
+    """Marks Docker as configured in a preview; previews replay inventory, so every proxy call is refused."""
+
+    def __init__(self) -> None:
+        self.url = "offline"
+
+    async def _call(self, op: str, method: str, path: str, convert: Any = None, **kw: Any) -> Any:
+        raise aiohttp.ClientConnectionError(f"preview has no Docker proxy for {op}")
 
 
 @contextmanager
@@ -70,19 +106,26 @@ def at(clock: Clock, cores: int) -> Iterator[None]:
 def _url(url: str) -> str:
     if not url:
         return ""
-    p = urlsplit(url)
-    host = p.hostname or ""
-    netloc = (f"[{host}]" if ":" in host else host) + (f":{p.port}" if p.port else "")
-    return urlunsplit((p.scheme, netloc, p.path, "", ""))
+    try:
+        p = urlsplit(url)
+        if not p.hostname or p.port == 0:
+            return previewlog.REDACTED
+    except ValueError:
+        return previewlog.REDACTED
+    netloc = p.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((p.scheme, netloc, "", "", ""))
 
 
-def _plain(value: object) -> object:
+def _plain(value: Any, secrets: Sequence[str] = (), path: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, str):
+        return previewlog.redact(URL.sub(lambda match: _url(match[0]), value), secrets)
     if isinstance(value, (set, frozenset)):
-        return sorted(value)
+        value = sorted(value)
     if isinstance(value, dict):
-        return {k: _plain(v) for k, v in value.items()}
+        return {(_plain(key, secrets) if path in NAMED_MAPS else key): _plain(item, secrets, (*path, key))
+                for key, item in value.items()}
     if isinstance(value, (list, tuple, deque)):
-        return [_plain(v) for v in value]
+        return [_plain(item, secrets, path) for item in value]
     return value
 
 
@@ -142,56 +185,91 @@ async def dump(bot: B.Bot) -> dict:
     now = B.time.time()
     tasks = await bot._read_tasks()
     shutdown = await bot._read_ups_shutdown()
-    arr = bot.array or await B.asyncio.to_thread(unraid.read, bot.cfg.emhttp)
+    vms = await bot._read_vms()
+    if bot.cfg.host_source == "api":
+        arr = await bot._read_array()
+        await panelwork._read_archive(bot)
+    else:
+        arr = await bot._read_array()
+        if arr is None and bot.array is not None:
+            arr = dataclasses.replace(bot.array, disks=[dataclasses.replace(d) for d in bot.array.disks])
+            smart.apply(arr.disks, None)
+        if arr is not None and tasks is not None and "smart_flags" in tasks:
+            smart.apply(arr.disks, tasks["smart_flags"])
+    source = "api" if isinstance(bot, _ApiReplay) else bot.cfg.host_source
     apps = bot.app_history
-    return formats.dump({
+    secrets = sorted(previewlog.secrets_of(bot.cfg), key=lambda text: (-len(text), text))
+    captured = _plain({
+        "vms": {"inventory": vms, "allow": list(bot.cfg.vms_allow), "states": list(bot.cfg.vms_states)},
+        "events": {"enabled": bot.cfg.events_enabled, "shown": bot.cfg.events_shown, "items": bot.events.dump(),
+                   "archive_available": bot.events.archive_available() if source == "api" and bot.cfg.events_enabled
+                   else None},
         "now": now, "cores": panel.CORES, "interval": bot.cfg.interval, "window": bot.window,
-        "snap": _plain(dataclasses.asdict(bot._snap or Snapshot())),
-        "loads": _plain(bot._loads),
-        "history": [list(r) for r in bot.history.samples if r[0] >= now - bot.window],
-        "apps": formats.dump({"samples": _plain(apps.samples),
+        "snap": dataclasses.asdict(panelwork.latest_snapshot(bot)),
+        "loads": bot._loads,
+        "history": [[r[0], *(v if math.isfinite(v) else None for v in r[1:])]
+                    for r in bot.history.samples if r[0] >= now - bot.window],
+        "apps": formats.dump({"samples": apps.samples,
                  "instances": {m: {n: [[*k, t] for k, t in ids.items()] for n, ids in names.items()}
                                for m, names in apps.instances.items()}}, 2),
         "array": dataclasses.asdict(arr) if arr else None,
-        "helper": bot.cfg.helper is not None, "tasks": tasks, "ups_shutdown": shutdown,
+        "mover": {"elapsed": run.shown if (run := panelwork._MOVERS.get(bot)) and arr and arr.mover else None,
+                  "times": {k: v for k, v in bot._task_times.items() if k.startswith(tasktimes.NATIVE)}},
+        "helper": bot.cfg.helper is not None,
+        "tasks": ({key: value for key, value in tasks.items() if key not in {"finished", "smart_flags"}}
+                  if tasks is not None else None),
+        "ups_shutdown": shutdown,
         "helper_node": dataclasses.asdict(bot.helper_node) if bot.helper_node else None,
-        "nodes": _plain(bot.nodes),
-        "ups": _plain(dataclasses.asdict(bot._ups)) if bot._ups else None,
+        "nodes": bot.nodes,
+        "ups": dataclasses.asdict(bot._ups) if bot._ups else None,
+        "speedtest": {"stale_hours": bot.cfg.speedtest_stale_hours, **bot.speedtest.dump()}
+        if bot.cfg.speedtest_url else None,
         "docker": bot.docker is not None, "engine": list(bot.engine) if bot.engine else None,
-        "containers": [_plain(dataclasses.replace(c, command=c.command if "watchtower" in c.image.lower() else ""
-                                                  ).__dict__) for c in bot.containers],
-        "services": [dataclasses.replace(s, url=_url(s.url), public_url=_url(s.public_url), vpn_url=_url(s.vpn_url),
-                                         expect="").__dict__ for s in bot.cfg.services],
-        "results": [list(r) for r in bot.svc_results], "exposed": _plain(bot.exposed),
+        "containers": [{"name": c.name, "state": c.state, "status": c.status, "project": c.project,
+                        "networks": c.networks} for c in bot.containers],
+        "container_jobs": bot._container_jobs(),
+        "services": [{"name": s.name, "container": s.container} for s in bot.cfg.services],
+        "results": bot.svc_results, "exposed": bot.exposed,
         "render": dict(bot.cfg.outputs[0].render), "render_base": dict(bot.cfg.render),
         "sections": bot.main.sections, "timing": timing(bot),
         "budget": _budget(bot), "delivery": _delivery(getattr(bot, "_preview_delivery", {})),
         "schedule": _schedule(bot, now),
-    }, FORMAT)
+    }, secrets)
+    return formats.dump({**captured, "host_source": source}, FORMAT)
 
 
 def _budget(bot: B.Bot) -> dict | None:
-    """The learned Discord limits with each channel id replaced: the main output becomes the preview's channel 2."""
+    """Anonymous learned limits and events for preview playback."""
     raw = bot.rate_budget.dump()
     if raw is None:
         return None
     ids = {bot.main.channel_id: 2}
+    hashes: dict[str, str] = {}
+    names = {key: f"bucket-{i}" for i, key in enumerate(dict.fromkeys(
+        [*raw["buckets"], *raw["routes"].values()]), 1)}
 
     def anon(key: str) -> str:
-        return re.sub(r"/channels/(\d+)", lambda m: f"/channels/{ids.setdefault(int(m[1]), len(ids) + 2)}", key)
-    return {**raw, "routes": {anon(k): v for k, v in raw["routes"].items()},
-            "evidence": {anon(k): v for k, v in raw["evidence"].items()}}
+        return re.sub(r"/(channels|guilds|webhooks)/(\d+)",
+                      lambda m: f"/{m[1]}/{ids.setdefault(int(m[2]), len(ids) + 2)}", key)
+
+    events = [{**event, "bucket": hashes.setdefault(event["bucket"], f"{len(hashes) + 1:032x}")
+               if event["bucket"] is not None else None} for event in raw["events"]]
+    return {**raw, "routes": {anon(k): names[v] for k, v in raw["routes"].items()},
+            "buckets": {names[k]: v for k, v in raw["buckets"].items()},
+            "evidence": {anon(k): v for k, v in raw["evidence"].items()}, "events": events}
 
 
 def _snapshot(raw: dict) -> Snapshot:
-    s = Snapshot(**raw)
-    s.load = tuple(s.load)  # type: ignore[assignment]
-    s.app_instances = {k: frozenset(tuple(x) for x in v) for k, v in s.app_instances.items()}  # type: ignore[misc]
-    s.grouped_apps, s.procs = frozenset(s.grouped_apps), frozenset(s.procs)
-    s.top_cpu = [tuple(x) for x in s.top_cpu]  # type: ignore[misc]
-    s.top_ram = [tuple(x) for x in s.top_ram]  # type: ignore[misc]
-    s.disk_io = {k: tuple(v) for k, v in s.disk_io.items()}  # type: ignore[misc]
-    return s
+    convert: dict[str, Callable[[Any], Any]] = {
+        "load": tuple,
+        "app_instances": lambda v: {k: frozenset(tuple(x) for x in items) for k, items in v.items()},
+        "grouped_apps": frozenset,
+        "procs": frozenset,
+        "top_cpu": lambda v: [tuple(x) for x in v],
+        "top_ram": lambda v: [tuple(x) for x in v],
+        "disk_io": lambda v: {k: tuple(x) for k, x in v.items()},
+    }
+    return Snapshot(**{k: convert[k](v) if k in convert and v is not None else v for k, v in raw.items()})
 
 
 def _array(raw: dict | None) -> unraid.Array | None:
@@ -201,22 +279,77 @@ def _array(raw: dict | None) -> unraid.Array | None:
                            "disks": [unraid.Disk(**d) for d in raw["disks"]]})
 
 
+def _mover(raw: object, array: object) -> tuple[float | None, dict[str, tasktimes.Record]]:
+    if not isinstance(raw, dict) or set(raw) != {"elapsed", "times"} or not isinstance(raw["times"], dict):
+        raise ValueError("invalid captured mover state")
+    elapsed, times = raw["elapsed"], raw["times"]
+    running = isinstance(array, dict) and array.get("mover") is True
+    kept = tasktimes.restore(times)
+    if elapsed is not None and not (running and tasktimes._number(elapsed)) or kept.keys() != times.keys() \
+            or any(not name.startswith(tasktimes.NATIVE) or set(times[name]) != {"at", "seconds"} for name in kept):
+        raise ValueError("invalid captured mover state")
+    return None if elapsed is None else float(elapsed), kept
+
+
 def load(data: dict, cfg: config.Config, tmp: str) -> B.Bot:
     """A Bot holding the dumped inputs and the edited display settings, ready for collect()."""
     data = formats.load(data, "preview snapshot", FORMAT)
+    source = data.get("host_source")
+    if source not in ("api", "files"):
+        raise ValueError("invalid captured host source")
+    captured = data["events"]
+    if not isinstance(captured, dict) or set(captured) != {"enabled", "shown", "items", "archive_available"} \
+            or type(captured["enabled"]) is not bool or type(captured["shown"]) is not int \
+            or not 1 <= captured["shown"] <= events.MAX_SHOWN:
+        raise ValueError("invalid captured event settings")
+    available = captured["archive_available"]
+    if not (type(available) is bool if source == "api" and captured["enabled"] else available is None):
+        raise ValueError("invalid captured archive status")
+    cfg.events_enabled, cfg.events_shown = captured["enabled"], captured["shown"]
+    vm_settings = data["vms"]
+    try:
+        if not isinstance(vm_settings, dict) or set(vm_settings) != {"inventory", "allow", "states"}:
+            raise ValueError("invalid VM settings")
+        config.schema.validate("vms", {"allow": vm_settings["allow"], "states": vm_settings["states"]})
+        for name in vm_settings["allow"]:
+            helperclient.target_name(name)
+        vms = None if vm_settings["inventory"] is None else helperclient.vms_data(vm_settings["inventory"])
+    except (ValueError, SystemExit, helperclient.Error):
+        raise ValueError("invalid captured VM settings") from None
+    cfg.vms_allow, cfg.vms_states = list(vm_settings["allow"]), list(vm_settings["states"])
+    if data["tasks"] is not None:
+        try:
+            helperclient.integrity_data(data["tasks"]["integrity"])
+        except (KeyError, TypeError, helperclient.Error):
+            raise ValueError("invalid captured integrity progress") from None
+    mover_elapsed, mover_times = _mover(data.get("mover"), data.get("array"))
     # The caller creates this private TemporaryDirectory; snapshot data cannot choose it. reviewed 2026-11
     # bearer:disable python_lang_path_traversal
     cfg.state_file, cfg.emhttp, cfg.host_root = (os.path.join(tmp, "state.json"), os.path.join(tmp, "emhttp"),
                                                  os.path.join(tmp, "host"))
     cfg.interval = data["interval"]
+    cfg.host_source = "files"
     cfg.services = [Service(**s) for s in data["services"]]
     # This simulated socket is inside the same caller-owned temporary directory. reviewed 2026-11
     # bearer:disable python_lang_path_traversal
     cfg.helper = helperclient.Settings(os.path.join(tmp, "helper.sock"), "SHAZZZBOT_PREVIEW") \
         if data["helper"] else None
     cfg.ups = "ups@preview" if data["ups"] is not None else ""
+    speed = data["speedtest"]
+    cfg.speedtest_url = "http://speedtest.preview" if speed else ""
+    cfg.speedtest_stale_hours = speed["stale_hours"] if speed else cfg.speedtest_stale_hours
     cfg.outputs[0].render = dict(data.get("render", {}))
-    bot = B.Bot(cfg)
+    bot = _ApiReplay(cfg) if source == "api" else B.Bot(cfg)
+    bot._task_times.update(mover_times)
+    if mover_elapsed is not None:
+        run = panelwork._MOVERS.setdefault(bot, tasktimes.MoverRun())
+        run.state, run.since, run.shown = True, B.time.monotonic() - mover_elapsed, mover_elapsed
+        # replay shows the captured value; recomputing it from since can round across a minute
+        cast(Any, run).elapsed = lambda _mono: mover_elapsed
+    bot.events.restore(captured["items"])
+    if available is True:
+        bot.events.set_archive([])
+    bot.cfg.events_notifications = ""
     bot.main.sections = data.get("sections")
     when = data.get("timing", {})
     bot.main.edit_every = when.get("edit_every", bot.main.edit_every)
@@ -228,9 +361,12 @@ def load(data: dict, cfg: config.Config, tmp: str) -> B.Bot:
     cast(Any, bot)._preview_schedule = _scheduled(data.get("schedule")) if same else None
     previewcfg.apply(bot, cfg)
     bot.window = data["window"]
+    if speed:
+        bot.speedtest.restore(speed, cfg)
     bot._snap = _snapshot(data["snap"])
     bot._loads.extend(tuple(x) for x in data["loads"])
-    bot.history.samples.extend(array("d", r) for r in data["history"])
+    bot.history.samples.extend(array("d", (r[0], *(math.nan if v is None else v for v in r[1:])))
+                               for r in data["history"])
     bot.app_history._restore(data["apps"], bot.window, data["now"])
     node = B.Node(**data["helper_node"]) if data["helper_node"] else None
 
@@ -241,14 +377,25 @@ def load(data: dict, cfg: config.Config, tmp: str) -> B.Bot:
     async def shutdown() -> dict:
         return data["ups_shutdown"]
 
+    async def machines() -> dict[str, list[str]] | None:
+        bot.vms = vms
+        return vms
+
+    bot.vms = vms
+    # Each fake reader keeps the real method's signature; mypy rejects any assignment to a method. reviewed 2026-11
+    bot._read_vms = machines  # type: ignore[method-assign]
     bot._read_tasks = tasks  # type: ignore[method-assign]
     bot._read_ups_shutdown = shutdown  # type: ignore[method-assign]
     bot.nodes = None if data["nodes"] is None else [tuple(n) for n in data["nodes"]]
-    bot._ups = Reading(**{**data["ups"], "status": tuple(data["ups"]["status"])}) if data["ups"] else None
-    bot.docker = object() if data["docker"] else None  # type: ignore[assignment]
+    bot._ups = Reading(**{**data["ups"], "status": tuple(data["ups"]["status"])}) \
+        if data["ups"] and bot.runs.on("ups") else None
+    bot.docker = OfflineDocker() if data["docker"] and bot.runs.on("docker") else None
     bot.engine = Engine(*data["engine"]) if data["engine"] else None
-    bot.containers = [Container(**{**c, "networks": tuple(c["networks"]), "ports": tuple(c["ports"])})
-                      for c in data["containers"]]
+    bot.containers = [Container(id="", **{**c, "networks": tuple(c["networks"])})
+                      for c in data["containers"]] if bot.runs.on("docker") else []
+    scheduled = data["container_jobs"] if bot.runs.on("docker") else []
+    # The fake keeps _container_jobs's signature; mypy rejects any assignment to a method. reviewed 2026-11
+    bot._container_jobs = lambda: scheduled  # type: ignore[method-assign]
     bot.svc_results = [Result(*r) for r in data["results"]]
     bot.exposed = None if data["exposed"] is None else [tuple(x) for x in data["exposed"]]
     return bot

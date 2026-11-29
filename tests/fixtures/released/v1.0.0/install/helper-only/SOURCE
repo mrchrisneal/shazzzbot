@@ -1,0 +1,151 @@
+{
+  "tag": "v1.0.0",
+  "revision": "5b9a69c1c0e9085be9c2798c3f6ae16522215b99",
+  "archive_sha256": "b3fef41be0427672cb57059a28e2bf6b79768a627d7ab5beca003c52eca62794",
+  "command": [
+    "bash",
+    "setup.sh",
+    "--helper-only",
+    "--helper-bundle",
+    "/capture/legacy-bundle"
+  ],
+  "entries": [
+    {
+      "path": "/boot/config/plugins/user.scripts/schedule.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "c140d6ed9c41606e9bbcc6a79f9a739b8602b3f45340aa751ca31f294d9806cb"
+    },
+    {
+      "path": "/boot/config/plugins/user.scripts/scripts/shazzzbot-helper",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/boot/config/plugins/user.scripts/scripts/shazzzbot-helper/description",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "e8241bf933678dd85546d789abbe9c80fdb7b7cd4b73f6fdca4ebac898717ce1"
+    },
+    {
+      "path": "/boot/config/plugins/user.scripts/scripts/shazzzbot-helper/name",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "0d38668c324f5e8d5475730cfaafa00e5b2b0adbf7007c6802486a12e4377c82"
+    },
+    {
+      "path": "/boot/config/plugins/user.scripts/scripts/shazzzbot-helper/script",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "c4857e3c8560df09463435a14c1b4d92c872d01374605d4474d9f0d7ce2c58b7"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/.identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "f94ce71c82ea821dbb30c1f22569761035606eac02795a6a8ccac55e710b9052"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/api.key",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "synthetic": true,
+      "sha256": "2bc58b4b2cadcb984d55af09c0a374f0fce2409a44b6edbb17fe08b6a385a5db"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/backups",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/backups/20261127-195620.e3aea14ac292",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/backups/20261127-195620.e3aea14ac292/helper",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/backups/20261127-195620.e3aea14ac292/helper/.identity.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "785dc08ccb3b4a8a439956e8935e1d2571b40c84905728b2b4ce983a4cd12a79"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/config.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "9b189b69716ab000d0f15045001bb28b7ac4aa8e42e8f96a0b2356ca41e6a656"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/helper-unraid.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "958439de6bb3577c58d2a19157632a1ac0db8b4d6b7c0f0995babb740077f4fb",
+      "release_asset": "helper-unraid.json"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/helper.pyz",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448,
+      "sha256": "34c3605dfc40e1cc13398d7cd1bb10d936b01fa649530a4d87b8be1a6f18073a",
+      "release_asset": "helper.pyz"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/policy.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "d25a8cccef12d4ae24ab5b5a0129ddf8c128e0bfd79763c9f52364197a9bface"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/shazzzbot-helper-unraid.py",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448,
+      "sha256": "a0dd653532a8e16a9f16dc523a7896b9bbb4ea6a8f005c6e1eaaf0eb97ddcf15",
+      "release_asset": "shazzzbot-helper-unraid.py"
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/transactions",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/transactions/20261127-195620.e3aea14ac292",
+      "uid": 0,
+      "gid": 0,
+      "mode": 448
+    },
+    {
+      "path": "/mnt/v100fixture/appdata/shazzzbot-helper/transactions/20261127-195620.e3aea14ac292/manifest.json",
+      "uid": 0,
+      "gid": 0,
+      "mode": 384,
+      "sha256": "cb9954dd6110410adcf98ac641845c09d74662f34d81eef87d886b5c0ee48e33"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Relay settings. Never commit this file.
+RELAY_ALLOW=relay.example.test

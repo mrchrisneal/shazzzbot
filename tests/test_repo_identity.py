@@ -20,7 +20,7 @@ def test_python_repository_urls_share_one_identity():
     assert setup_config.ICON_URL == f"https://raw.githubusercontent.com/{REPO}/main/assets/icon.png"
 
 
-@pytest.mark.parametrize("name", ["REPO_URL", "RELEASE_API", "SOURCE_URL", "IMAGE"])
+@pytest.mark.parametrize("name", ["REPO_URL", "SOURCE_URL", "IMAGE"])
 def test_standalone_setup_defaults_keep_the_canonical_repository(name):
     source = (ROOT / "setup.sh").read_text()
     found = re.search(r"^" + name + r'=\"\$\{SHAZZZBOT_[A-Z_]+:-([^}]+)\}\"$', source, re.MULTILINE)

@@ -6,15 +6,19 @@ near-invisible when the row is fine. Discord timestamps do not render inside cod
 import os
 import re
 import time
-from collections.abc import Collection, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import NamedTuple
 
 import discord
 
-from . import schema
+from . import glyphs, schema
+from . import smart as health
 from .apphistory import AppHistory
 from .docker import Container, Engine
-from .glyphs import CRIT, OK, WARN
+from .glyphs import CRIT, GREEN, OK, WARN
 from .host import Snapshot
 from .unraid import Array, Disk
 
@@ -57,6 +61,7 @@ class Part(NamedTuple):
     block: bool = False  # embed view: one "**label:** head: value" line per row, not inline fields
     trends: Sequence[Trend | None] = ()
     colours: Sequence[tuple[int, ...]] = ()
+    disk_icons: bool = False
 
 
 class Section(NamedTuple):
@@ -70,10 +75,21 @@ class Section(NamedTuple):
     issues_limit: int | None = None
 
 
-def use_ok_glyph(glyph: str) -> None:
-    """Set once at startup; renderers read SLOT at call time, so never bind it by name."""
-    global SLOT
-    SLOT = (glyph, *SLOT[1:])
+_HEALTHY: ContextVar[str] = ContextVar("healthy_glyph", default=OK)
+
+
+@contextmanager
+def healthy_glyph(green: bool) -> Iterator[None]:
+    """Renders inside this block use the bot's healthy glyph; tasks and to_thread workers get their own copy."""
+    token = _HEALTHY.set(GREEN if green else OK)
+    try:
+        yield
+    finally:
+        _HEALTHY.reset(token)
+
+
+def slot(lv: int) -> str:
+    return _HEALTHY.get() if lv == FINE else SLOT[lv]
 
 
 def level(value: float, th: tuple[float, float]) -> int:
@@ -82,17 +98,18 @@ def level(value: float, th: tuple[float, float]) -> int:
 
 
 def glyph(lv: int) -> str:
-    return "+" if lv == MORE else "  " if lv == NOTE else " " if lv == CONT else SLOT[lv]
+    return "+" if lv == MORE else "  " if lv == NOTE else " " if lv == CONT else slot(lv)
 
 
 def worst(rows: list[Row]) -> int:
     return max((lv for lv, _ in rows), default=FINE)
 
 
-def table(rows: list[Row], limit: int = 1024) -> str:
+def table(rows: list[Row], limit: int = 1024, leads: Sequence[str] = ()) -> str:
     """Status glyphs only when a row has a status. Rows that would pass Discord's `limit` are cut."""
-    glyphs = any(lv > FINE for lv, _ in rows)
-    lines = [(f"{glyph(lv)} {text}" if glyphs or lv == MORE else text).rstrip() for lv, text in rows]
+    status = any(leads) or any(lv > FINE for lv, _ in rows)
+    lines = [(f"{leads[i] if i < len(leads) and leads[i] else glyph(lv)} {text}"
+              if status or lv == MORE else text).rstrip() for i, (lv, text) in enumerate(rows)]
     out, cut = lines, 0
     fence = "```ansi\n" if any("\x1b" in line for line in lines) else "```\n"
     while len(text := fence + "\n".join(out) + "\n```") > limit:
@@ -104,6 +121,24 @@ def table(rows: list[Row], limit: int = 1024) -> str:
 def clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n - 1].rstrip() + ELL
 
+
+def plain(text: str, n: int) -> str:
+    """Untrusted text as one literal line in Discord: no markdown, mentions, or masked links. n caps the input."""
+    flat = clip(" ".join("".join(c if c.isprintable() else " " for c in text).split()), n)
+    out = re.sub(r"([\\*_~|`\[\]<])", r"\\\1", flat).replace("@", "@\u200b")
+    return re.sub(r"^(\d+)([.)])", r"\1\\\2", re.sub(r"^([#>+-])", r"\\\1", out))
+
+
+def fit(lines: Sequence[str], omitted: int = 0, limit: int = 1870) -> str:
+    """lines[0] is a heading; the rest stop before limit, and the cut ones count into "...and N more."."""
+    out, size = list(lines[:1]), sum(len(line) + 1 for line in lines[:1])
+    for i, line in enumerate(lines[1:]):
+        if size + len(line) > limit:
+            omitted += len(lines) - 1 - i
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out + ([f"...and {omitted} more."] if omitted else []))
 
 def drive(name: str) -> str:
     return clip(name, 11)
@@ -147,7 +182,8 @@ def kv(lv: int, label: str, value: str, width: int = LABEL) -> Row:
 
 
 def mem(mb: float) -> str:
-    return f"{mb / 1024:.1f}GB" if mb >= 1024 else f"{mb:.0f}MB"
+    decimal = mb * 2**20 / 1e6
+    return size(mb * 1024) if decimal >= 1000 else f"{decimal:.0f}MB"
 
 
 def capacity(used: float, total: float, divisor: float, unit: str) -> str:
@@ -160,24 +196,27 @@ def uptime(seconds: int) -> str:
 
 
 def size(kb: float) -> str:
-    for unit in "KMG":
-        if kb < 1024:
+    kb *= 1024 / 1000
+    for unit in "KMGTPEZ":
+        if kb < 999.95:
             return f"{kb:.1f}{unit}B"
-        kb /= 1024
-    return f"{kb:.1f}TB"
+        kb /= 1000
+    return f"{kb:.1f}YB"
 
 
 def system_checks(s: Snapshot, th: Thresholds) -> list[Row]:
-    rows = [
-        (level(s.cpu_pct, th["resource"]), f"CPU {s.cpu_pct:.0f}%"),
-        (level(s.ram_pct, th["resource"]), f"RAM {s.ram_pct:.0f}%"),
-        (level(s.iowait_pct, th["iowait"]), f"I/O wait {s.iowait_pct:.0f}%"),
-        *((lv, "Load " + ", ".join(f"{v:.2f} ({m})" for v, m in zip(s.load, ("1m", "5m", "15m"))
-                                   if level(v / CORES, th["load"]) == lv)) for lv in (CRITICAL, WARNING)
-          if any(level(v / CORES, th["load"]) == lv for v in s.load)),
-        (level(s.disk_util_pct, th["disk_busy"]), f"Disk I/O {s.disk_util_pct:.0f}% busiest"),
-    ]
-    if s.net_speed_mbps:
+    rows = [(level(v, th[key]), f"{name} {v:.0f}%") for name, v, key in (
+        ("CPU", s.cpu_pct, "resource"), ("RAM", s.ram_pct, "resource"), ("I/O wait", s.iowait_pct, "iowait"),
+    ) if v is not None]
+    loads = s.load or ()
+    for lv in (CRITICAL, WARNING):
+        names = [f"{v:.2f} ({m})" for v, m in zip(loads, ("1m", "5m", "15m"))
+                 if level(v / CORES, th["load"]) == lv]
+        if names:
+            rows.append((lv, "Load " + ", ".join(names)))
+    if s.disk_util_pct is not None:
+        rows.append((level(s.disk_util_pct, th["disk_busy"]), f"Disk I/O {s.disk_util_pct:.0f}% busiest"))
+    if s.net_speed_mbps and s.net_rx_mbps is not None and s.net_tx_mbps is not None:
         pct = 100 * max(s.net_rx_mbps, s.net_tx_mbps) / s.net_speed_mbps
         rows.append((level(pct, th["resource"]), f"Net I/O {pct:.0f}% of link"))
     if s.temp_c is not None:
@@ -186,18 +225,38 @@ def system_checks(s: Snapshot, th: Thresholds) -> list[Row]:
 
 
 def disk_temp(d: Disk, th: Thresholds) -> int:
-    return level(d.temp, th["hdd_temp" if d.rotational else "ssd_temp"]) if d.temp is not None else FINE
+    key = d.temp_key
+    return level(d.temp, th[key]) if d.temp is not None and key is not None else FINE
 
 
-def disk_checks(d: Disk, smart: Collection[str] = frozenset(), th: Thresholds = DEFAULT_THRESHOLDS) -> list[Row]:
+def smart_warnings(d: Disk, smart: Collection[str] | None) -> int:
+    """Unraid's unacknowledged SMART warnings; without them, the raw counters, raised by any helper count."""
+    if d.flags is not None:
+        return len(d.flags)
+    n = health.warnings(d.smart)
+    return n if smart is None else max(n, sum(name == d.name for name in smart))
+
+
+def smart_known(d: Disk) -> bool:
+    return bool(d.smart or d.flags) or d.acked
+
+
+def smart_cell(d: Disk, smart: Collection[str] | None) -> str:
+    n = smart_warnings(d, smart)
+    return plural(n, "warning") if n else "ok" if smart_known(d) else "-"
+
+
+def disk_checks(d: Disk, smart: Collection[str] | None = None, th: Thresholds = DEFAULT_THRESHOLDS) -> list[Row]:
     """Unraid's own health verdict: disk status, read/write errors, unacknowledged SMART warnings, temperature."""
     rows = []
-    if d.status != "DISK_OK":
+    if d.status is not None and d.status != "DISK_OK":
         rows.append((CRITICAL, f"{d.name} {d.status}"))
     if d.errors:
         rows.append((CRITICAL, f"{d.name} {count(d.errors)} read/write errors"))
-    if d.name in smart:
-        rows.append((WARNING, f"{d.name} SMART warning"))
+    if n := smart_warnings(d, smart):
+        detail = f": {health.flag_text(d.flags)}" if d.flags else f": {health.summary(d.smart)}" if d.smart else ""
+        label = "SMART warning" if n == 1 else f"{n} SMART warnings"
+        rows.append((WARNING, f"{d.name} {label}{detail}"))
     if d.used_pct is not None and (full := level(d.used_pct, th["disk_full"])):
         rows.append((full, f"{d.name} {d.used_pct:.0f}% used"))
     if temp_level := disk_temp(d, th):
@@ -205,23 +264,25 @@ def disk_checks(d: Disk, smart: Collection[str] = frozenset(), th: Thresholds = 
     return rows
 
 
-def array_checks(a: Array, smart: Collection[str] = frozenset(), th: Thresholds = DEFAULT_THRESHOLDS) -> list[Row]:
+def array_checks(a: Array, smart: Collection[str] | None = None, th: Thresholds = DEFAULT_THRESHOLDS) -> list[Row]:
     rows = [(FINE if a.state == "STARTED" else CRITICAL, f"Array {a.state}")]
     p = a.parity
-    if not p.running and (p.last_exit or p.last_errors):
-        rows.append((WARNING, f"Last parity check: exit {p.last_exit}, {p.last_errors} errors"))
+    if p.running is False and (p.last_exit or p.last_errors):
+        exit_code = "-" if p.last_exit is None else p.last_exit
+        errors = "-" if p.last_errors is None else p.last_errors
+        rows.append((WARNING, f"Last parity check: exit {exit_code}, {errors} errors"))
     for d in a.disks:
         rows += disk_checks(d, smart, th)
     return rows
 
 
 def alerts(s: Snapshot, a: Array | None, cs: list[Container], th: Thresholds,
-           smart: frozenset[str] = frozenset()) -> list[Row]:
+           smart: Collection[str] | None = None) -> list[Row]:
     rows = system_checks(s, th) + (array_checks(a, smart, th) if a else [])
     if a and a.usage:
         used, total = a.usage
         rows.append((level(100 * used / total, th["disk_full"]),
-                     f"Array {capacity(used, total, 2**30, 'TB')} ({100 * used / total:.0f}%)"))
+                     f"Array {capacity(used, total, 1e12 / 1024, 'TB')} ({100 * used / total:.0f}%)"))
     rows += [(CRITICAL, f"{c.name} unhealthy") for c in cs if c.unhealthy]
     return sorted((r for r in rows if r[0]), key=lambda r: -r[0])
 
@@ -262,7 +323,9 @@ def apps_section(s: Snapshot, history: AppHistory | None = None, window: int | N
     end = time.time() if now is None else now
     start = end - seconds
 
-    def top(apps: list[tuple[str, str]], heading: str, metric: str) -> Part:
+    def top(apps: list[tuple[str, str]] | None, heading: str, metric: str) -> Part:
+        if apps is None:
+            return Part([(FINE, ("-",))], heading, "llrl")
         rows = []
         trends = []
         series = {name: history.values(metric, name, start, end) if history else [] for name, _ in apps}
@@ -271,9 +334,9 @@ def apps_section(s: Snapshot, history: AppHistory | None = None, window: int | N
             trend = Trend(tuple(samples), start, end, history.interval * 3,
                           BLUE if metric == "cpu" else GREEN) if history and samples else None
             text = spark(samples, TREND_WIDTH, start=start, end=end) if trend else NO_DATA * TREND_WIDTH
-            bare = name not in s.grouped_apps and not name.startswith(("*", "VM:", "LXC:"))
-            grouped = bare and (len(s.app_instances.get(name, ())) > 1
-                                or bool(history and history.multiple(metric, name, start, end)))
+            bare = name not in (s.grouped_apps or ()) and not name.startswith(("*", "VM:", "LXC:"))
+            grouped = bare and s.app_instances is not None and (
+                len(s.app_instances.get(name, ())) > 1 or bool(history and history.multiple(metric, name, start, end)))
             marker = " (+)" if grouped else ""
             limit = 32 - len(marker)
             label = (name if len(name) <= limit else name[:limit - 3] + "...") + marker
@@ -281,16 +344,18 @@ def apps_section(s: Snapshot, history: AppHistory | None = None, window: int | N
             trends.append(trend)
         return Part(rows or [(FINE, ("none",))], heading, "llrl", cut=1 if apps else None,
                     trends=trends)
-    parts = [top([(n, f"{v:.1f}%") for n, v in s.top_cpu], f"By CPU ({s.cpu_pct:.0f}%)", "cpu"),
-             top([(n, mem(v)) for n, v in s.top_ram],
-                 f"By RAM ({capacity(s.ram_used_mb, s.ram_total_mb, 1024, 'GB')})", "ram")]
+    cpu = "-" if s.cpu_pct is None else f"{s.cpu_pct:.0f}%"
+    ram = "-" if s.ram_used_mb is None or s.ram_total_mb is None else capacity(
+        s.ram_used_mb, s.ram_total_mb, 1e9 / 2**20, "GB")
+    parts = [top(None if s.top_cpu is None else [(n, f"{v:.1f}%") for n, v in s.top_cpu], f"By CPU ({cpu})", "cpu"),
+             top(None if s.top_ram is None else [(n, mem(v)) for n, v in s.top_ram], f"By RAM ({ram})", "ram")]
     partial = any(NO_DATA in row[1][3] for part in parts for row in part.rows if len(row[1]) == 4)
     note = f"Trends, last {span(seconds)}{' (partial data)' if partial else ''}" if history or partial else ""
     return Section("apps", "Top Apps", parts, note=note)
 
 
 def map_disk_alerts(a: Array, rows: Sequence[Row]) -> dict[str, Row]:
-    names = {key: d.name for d in a.disks for key in (d.device, "/dev/" + d.device)}
+    names = {key: d.name for d in a.disks if d.device is not None for key in (d.device, "/dev/" + d.device)}
     out = {}
     for lv, text in rows:
         device, space, rest = text.partition(" ")
@@ -301,59 +366,102 @@ def map_disk_alerts(a: Array, rows: Sequence[Row]) -> dict[str, Row]:
     return out
 
 
-def array_section(a: Array, smart: Collection[str] = frozenset(),
+def array_section(a: Array | None, smart: Collection[str] | None = None,
                   io: dict[str, tuple[float, float, float]] | None = None,
-                  th: Thresholds = DEFAULT_THRESHOLDS) -> Section:
+                  th: Thresholds = DEFAULT_THRESHOLDS, unmeasured: Collection[str] | None = (), *,
+                  io_incomplete: bool = False, api: bool = False) -> Section:
+    if a is None:
+        return Section("disks", "Disks", [Part([(FINE, ("-",))], "Array Status")])
+    unknown_inventory = unmeasured is None
+    unmeasured = unmeasured or ()
     io = io or {}
     cells = [(FINE, ("Disk", "Temp", "Used", "Free", "Read", "Write", "Busy", "Errors", "SMART"))]
-    warned = list(smart)
+    warned = {d.name: smart_warnings(d, smart) for d in a.disks}
+    incomplete = io_incomplete or unknown_inventory or any(d.device is None or d.device in unmeasured for d in a.disks)
     marks: list[tuple[int, ...]] = [()]
     tr = tw = tb = 0.0
+    loads = []
     busy_rows: list[Row] = []
     for d in a.disks:
         temp = f"{d.temp}C" if d.temp is not None else "-"
-        used = f"{d.used_pct:.0f}%" if d.used_pct is not None else "-"
-        free = size(d.free_kb) if d.free_kb is not None else "-"
-        r, w, busy = io.get(d.device, (0.0, 0.0, 0.0))
+        percent = d.used_pct
+        used = f"{percent:.0f}%" if percent is not None else "-"
+        free_known = percent is not None or api and d.size_kb is None
+        free = size(d.free_kb) if d.free_kb is not None and free_known else "-"
+        r, w, busy = io.get(d.device or "", (0.0, 0.0, 0.0))
+        loads.append(busy)
         tr, tw, tb = tr + r, tw + w, max(tb, busy)
-        n = warned.count(d.name)
-        busy_lv = level(busy, th["disk_busy"])
+        n = warned[d.name]
+        smart_level = WARNING if n else FINE
+        unknown_io = (unknown_inventory or d.device is None or d.device in unmeasured
+                      or (io_incomplete and d.device not in io))
+        busy_lv = FINE if unknown_io else level(busy, th["disk_busy"])
         if busy_lv:
             busy_rows.append((busy_lv, f"{d.name} {busy:.0f}% busy"))
-        cells.append((max(worst(disk_checks(d, smart, th)), busy_lv),
-                      (drive(d.name), temp, used, free, flow(r, 1024, "B/s"), flow(w, 1024, "B/s"),
-                       f"{busy:.0f}%", count(d.errors), plural(n, "warning") if n else "ok")))
-        used_lv = FINE if d.used_pct is None else level(d.used_pct, th["disk_full"])
+        rates = ("-", "-", "-") if unknown_io else (flow(r, 1024, "B/s"), flow(w, 1024, "B/s"), f"{busy:.0f}%")
+        errors_label = "-" if d.errors is None else count(d.errors)
+        cells.append((max(worst(disk_checks(d, smart, th)), busy_lv, smart_level),
+                      (drive(d.name), temp, used, free, *rates, errors_label, smart_cell(d, smart))))
+        used_lv = FINE if percent is None else level(percent, th["disk_full"])
         marks.append((FINE, disk_temp(d, th), used_lv, *(FINE,) * 3, busy_lv, CRITICAL if d.errors else FINE,
-                      WARNING if n else FINE))
+                      smart_level))
     if a.disks:
         temps = [d.temp for d in a.disks if d.temp is not None]
-        sized = [d for d in a.disks if d.used_pct is not None]
-        total_kb, free_kb = sum(d.size_kb for d in sized), sum(d.free_kb or 0 for d in sized)
-        loads = [io.get(d.device, (0.0, 0.0, 0.0))[2] for d in a.disks]
-        errors, n = sum(d.errors for d in a.disks), sum(warned.count(d.name) for d in a.disks)
+        errors, n = sum(d.errors or 0 for d in a.disks), sum(warned[d.name] for d in a.disks)
+        errors_label = "-" if any(d.errors is None for d in a.disks) else count(errors)
         avg_temp = sum(temps) / len(temps) if temps else None
-        used_pct = 100 * (1 - free_kb / total_kb) if total_kb else None
+        total_rates = ("-", "-", "-") if incomplete else (flow(tr, 1024, "B/s"), flow(tw, 1024, "B/s"),
+                                                                     f"~{sum(loads) / len(loads):.0f}%")
         cells.append((FINE, ("Total", "-" if avg_temp is None else f"~{avg_temp:.0f}C",
-                             "-" if used_pct is None else f"{used_pct:.0f}%",
-                             size(free_kb) if sized else "-",
-                             flow(tr, 1024, "B/s"), flow(tw, 1024, "B/s"), f"~{sum(loads) / len(loads):.0f}%",
-                             count(errors), plural(n, "warning") if n else "ok")))
-        marks.append((FINE, FINE if avg_temp is None else level(avg_temp, th["hdd_temp"]),
-                      FINE if used_pct is None else level(used_pct, th["disk_full"]), *(FINE,) * 4,
+                             "-", "-",
+                             *total_rates,
+                             errors_label, plural(n, "warning") if n else "ok" if any(smart_known(d) for d in a.disks)
+                             else "-")))
+        marks.append((FINE, max((disk_temp(d, th) for d in a.disks), default=FINE),
+                      *(FINE,) * 5,
                       CRITICAL if errors else FINE, WARNING if n else FINE))
     reasons = [(lv, text) for lv, text in array_checks(a, smart, th) if lv > FINE] + busy_rows
     issues = sum(lv > FINE for lv, c in cells if c[0] != "Total")
     state = f"Array {a.state.lower()}"
     if a.state == "STARTED":
-        state += f" ({issues} issue{'s' * (issues != 1)})" if issues else " (no issues)"
+        unknown_health = any(d.status is None or d.errors is None for d in a.disks)
+        empty_status = " (health -)" if unknown_health else " (no issues)"
+        state += f" ({issues} issue{'s' * (issues != 1)})" if issues else empty_status
     head = (max((lv for lv, _ in cells), default=FINE) if a.state == "STARTED" else CRITICAL, (state,))
-    totals = [(FINE, (f"Total read: {flow(tr, 1024, 'B/s')}",)), (FINE, (f"Total write: {flow(tw, 1024, 'B/s')}",)),
-              (FINE, (f"Busiest disk: {tb:.0f}%",))]
+    total_read, total_write, busiest = ("-", "-", "-") if incomplete else (
+        flow(tr, 1024, "B/s"), flow(tw, 1024, "B/s"), f"{tb:.0f}%")
+    totals = [(FINE, (f"Total read: {total_read}",)), (FINE, (f"Total write: {total_write}",)),
+              (FINE, (f"Busiest disk: {busiest}",))]
+    icons = [""]
+    for d in a.disks:
+        temp_level = disk_temp(d, th)
+        colour = ("yellow-on", "red-on")[temp_level - 1] if temp_level > FINE else d.color
+        if warned[d.name] and colour and colour.startswith("green-"):
+            colour = "yellow-" + colour.removeprefix("green-")
+        valid = colour is not None and glyphs.UNRAID_COLOR.fullmatch(colour)
+        icons.append(f"u:{colour}" if valid else "")
+    if a.disks:
+        icons.append("")
+    capacity_rows = [(FINE, ("Storage", "Size", "Used", "Free", "Used%"))]
+    for name, usage in a.capacities:
+        values = (size(usage[1]), size(usage[0]), size(usage[1] - usage[0]), f"{100 * usage[0] / usage[1]:.0f}%") \
+            if usage else ("-", "-", "-", "-")
+        capacity_rows.append((FINE, (drive(name), *values)))
+    smart_rows = [(WARNING if warned[d.name] else FINE, (drive(d.name), smart_cell(d, smart))) for d in a.disks]
+    if a.disks:
+        total_warnings = sum(warned[d.name] for d in a.disks)
+        smart_rows.append((WARNING if total_warnings else FINE,
+                           ("Total", plural(total_warnings, "warning") if total_warnings
+                                     else "ok" if any(smart_known(d) for d in a.disks) else "-")))
     return Section("disks", "Disks", [Part([head, *totals], "Array Status", cut=None),
-                                      Part(cells, align="lrrrrrrrr", heads=True, marks=marks, only="embed image"),
+                                      Part(cells, align="lrrrrrrrr", heads=True, marks=marks, icons=icons,
+                                           only="image", disk_icons=True),
+                                      Part([(lv, c[:-1]) for lv, c in cells], align="lrrrrrrr", heads=True,
+                                           marks=[m[:-1] for m in marks], icons=icons, only="embed", disk_icons=True),
                                       Part([(lv, c[:-2]) for lv, c in cells], align="lrrrrrr", heads=True,
-                                           marks=[m[:-2] for m in marks], only="text")],
+                                           marks=[m[:-2] for m in marks], icons=icons, only="text", disk_icons=True),
+                                      Part(capacity_rows, "Capacity", "lrrrr", heads=True),
+                                      Part(smart_rows, "SMART", cut=None, only="text embed")],
                    issues=group_usage(reasons, th))
 
 
@@ -372,6 +480,37 @@ def stack_state(cs: list[Container]) -> Row:
 def stack_icon(state: Row) -> str:
     lv, name = state
     return f"dot{lv}" if lv else "run" if name == "up" else "stop"
+
+
+def vms_section(vms: dict[str, list[str]] | None, s: Snapshot, allow: Sequence[str] = (),
+                states: Sequence[str] = schema.VM_STATES) -> Section:
+    if vms is None:
+        return Section("vms", "VMs", [Part([(FINE, ("-",))], "Virtual machines")])
+    counts = Counter(name for names in vms.values() for name in names)
+    allowed, visible = set(allow), set(states)
+    rows: list[tuple[int, tuple[str, ...]]] = [(FINE, ("VM", "State", "CPU", "RAM"))]
+    icons = [""]
+    for state in schema.VM_STATES:
+        if state not in visible:
+            continue
+        for name in sorted(vms[state]):
+            if allowed and name not in allowed:
+                continue
+            cpu = ram = "-"
+            if state == "running" and counts[name] == 1 and re.fullmatch(r"[A-Za-z0-9_.-]{1,57}", name):
+                key = "VM: " + name
+                if s.apps_cpu is not None and key in s.apps_cpu:
+                    cpu = f"{s.apps_cpu[key]:.1f}%"
+                if s.apps_ram is not None and key in s.apps_ram:
+                    ram = size(s.apps_ram[key] * 1024)
+            label = "".join(c if c.isprintable() else " " for c in name).replace("`", "'")
+            rows.append((FINE, (label, state, cpu, ram)))
+            icons.append({"running": "run", "paused": "pause", "stopped": "stop"}[state])
+    if len(rows) == 1:
+        rows.append((FINE, ("none", "", "", "")))
+        icons.append("")
+    return Section("vms", "VMs", [Part(rows, "Virtual machines", heads=True, block=True,
+                                       align="llrr", cut=0, icons=icons)])
 
 
 def docker_section(cs: list[Container], engine: Engine | None) -> Section:

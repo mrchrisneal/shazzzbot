@@ -1,4 +1,5 @@
 import json
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -25,7 +26,8 @@ ENVS = ("SHAZZZBOT_PROBE", "SHAZZZBOT_TIMEZONE", "SHAZZZBOT_UPS", "SHAZZZBOT_NET
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for name in ENVS:
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 def example():
@@ -76,13 +78,13 @@ def test_http_check(url, ok):
 def test_prompted_run_takes_every_detected_value(tmp_path, monkeypatch, capsys):
     probe_file(tmp_path, monkeypatch, PROBE)
     calls = lookups(monkeypatch, [{"id": ROLE, "name": "Mods"}])
-    # time zone, UPS, Netdata, Jellyfin, Jellyfin key, restarts, admin/operate/view roles, owner, /blowup, checks
-    feed(monkeypatch, ["", "", "y", "", "jf-key", "1,3", "1", "", "1", "", "y", "1"])
+    feed(monkeypatch, ["", "", "y", "", "yes", "jf-key", "1,3", "1", "", "1", "", "y", "1"])
     cfg, env = example()
     detected = steps.run(sc, sc.Wizard(True), cfg, env, {".env", "config.toml"}, "t", GUILD)
     data = tomllib.loads("\n".join(cfg))
     assert data["timezone"] == "America/Los_Angeles" and data["ups"] == {"target": "ups@198.51.100.2:3493"}
     assert data["netdata"]["url"] == "http://198.51.100.2:19999" and data["jellyfin"]["url"] == "http://198.51.100.2:8096"
+    assert data["jellyfin"]["allow_http"] is True
     assert data["restarts"]["allow"] == ["nextcloud", "mariadb"] and data["blowup_user_id"] == int(OWNER)
     assert data["perms"]["admin"] == {"roles": [int(ROLE)], "users": [int(OWNER)]}
     assert data["perms"]["view"]["roles"] == [int(ROLE)] and data["perms"]["operate"]["roles"] == []
@@ -148,10 +150,21 @@ def test_menu_without_manual_entry_treats_m_as_invalid(monkeypatch):
 
 
 def test_jellyfin_without_a_key_is_skipped(monkeypatch, capsys):
-    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_URL", "http://j:8096")
+    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_URL", "https://j:8096")
     _cfg, env = example()
     assert steps.jellyfin(sc, sc.Wizard(False), {}, env, {".env"}) == ""
     assert "Jellyfin skipped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("prompt", [False, True])
+def test_http_jellyfin_is_skipped_without_explicit_consent(monkeypatch, prompt):
+    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_URL", "http://j:8096")
+    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_KEY", "fixture-jellyfin")
+    feed(monkeypatch, [""] if prompt else [])
+    _cfg, env = example()
+    original = env.copy()
+    assert steps.jellyfin(sc, sc.Wizard(prompt), {}, env, {".env"}) == ""
+    assert env == original
 
 
 def test_detected_check_that_fails_validation_is_skipped(monkeypatch, capsys):
@@ -164,3 +177,69 @@ def test_detected_check_that_fails_validation_is_skipped(monkeypatch, capsys):
     found = [{"name": "nextcloud", "webui": "http://198.51.100.2:8443/"}]
     assert steps.checks(sc, sc.Wizard(True), found) == []
     assert "skipped nextcloud: bad check" in capsys.readouterr().err
+
+
+def test_netdata_ca_link_and_exact_copy_command(capsys):
+    steps.netdata_help(sc, {"ca": True, "webgui": "https://192.0.2.5:8443", "docker_gid": "281"})
+    lines = capsys.readouterr().err.splitlines()
+    assert "https://192.0.2.5:8443/Apps?search=netdata (log in to Unraid first if it asks)" in lines
+    command = next(line for line in lines if line.startswith("docker run "))
+    assert shlex.split(command) == [
+        "docker", "run", "-d", "--name", "netdata", "--network", "host", "--restart", "unless-stopped",
+        "--cap-add", "SYS_PTRACE", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined",
+        "--log-opt", "max-size=200m", "--log-opt", "max-file=1", "-e", "PGID=281", "-e", "DO_NOT_TRACK=1",
+        "-v", "/proc:/host/proc:ro", "-v", "/sys:/host/sys:ro", "-v", "/etc/os-release:/host/etc/os-release:ro",
+        "-v", "/etc/passwd:/host/etc/passwd:ro", "-v", "/etc/group:/host/etc/group:ro",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock:ro", "-v", "/mnt/user/appdata/netdata/config:/etc/netdata",
+        "-v", "/mnt/user/appdata/netdata/lib:/var/lib/netdata",
+        "-v", "/mnt/user/appdata/netdata/cache:/var/cache/netdata",
+        "netdata/netdata:stable",
+    ]
+    assert "Community Applications installs are the ones Unraid can edit and update." in lines
+
+
+@pytest.mark.parametrize("found", [
+    {}, {"ca": False, "webgui": "http://192.0.2.5"}, {"ca": "true", "webgui": "http://192.0.2.5"},
+    {"ca": True, "webgui": "https://user@192.0.2.5"}, {"ca": True, "webgui": "http://192.0.2.5;echo bad"},
+    {"ca": True, "webgui": "http://192.0.2.5:0"}, {"ca": True, "webgui": "http://192.0.2.5:99999"},
+    {"ca": True, "webgui": "http://[broken"}, {"ca": True, "webgui": "http://bad"},
+    {"ca": True, "webgui": "https://192.0.2.5/\x1b"},
+])
+def test_netdata_help_does_not_print_untrusted_webgui(found, capsys):
+    steps.netdata_help(sc, found)
+    out = capsys.readouterr().err
+    assert steps.NETDATA_HELP in out
+    assert "/Apps?search=" not in out
+    assert "docker run " not in out
+
+
+@pytest.mark.parametrize("gid", [None, 281, "", "281;echo bad", "281\n", "-1", "\u0661"])
+def test_netdata_command_requires_ascii_digits(gid, capsys):
+    steps.netdata_help(sc, {"docker_gid": gid})
+    assert "docker run " not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("prompt,detected,given,shown", [
+    (True, "", "", True), (True, "http://192.0.2.5:19999", "", False),
+    (True, "", "http://n:19999", False), (False, "", "", False),
+])
+def test_netdata_install_advice_only_when_needed(monkeypatch, capsys, prompt, detected, given, shown):
+    monkeypatch.setattr(steps, "probe", lambda: {"netdata": detected, "docker_gid": "281"})
+    monkeypatch.setattr(sc, "lookup", lambda *_args: None)
+    if given:
+        monkeypatch.setenv("SHAZZZBOT_NETDATA_URL", given)
+    feed(monkeypatch, [""] * 10)
+    cfg, env = example()
+    steps.run(sc, sc.Wizard(prompt), cfg, env, {".env", "config.toml"}, "t", GUILD)
+    assert ("docker run " in capsys.readouterr().err) is shown
+
+
+def test_https_jellyfin_needs_no_http_opt_in(monkeypatch):
+    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_URL", "https://jellyfin.example:8920")
+    monkeypatch.setenv("SHAZZZBOT_JELLYFIN_KEY", "fixture-jellyfin")
+    monkeypatch.setattr(sc, "lookup", lambda *a: pytest.fail("unattended: no Discord lookup"))
+    cfg, env = example()
+    steps.run(sc, sc.Wizard(False), cfg, env, {".env", "config.toml"}, "t", GUILD)
+    data = tomllib.loads("\n".join(cfg))
+    assert data["jellyfin"]["url"] == "https://jellyfin.example:8920"
+    assert data["jellyfin"].get("allow_http") is not True and "JELLYFIN_KEY=fixture-jellyfin" in env

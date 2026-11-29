@@ -6,7 +6,7 @@ import io
 import logging
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -14,7 +14,7 @@ import discord
 from PIL import Image, ImageDraw
 
 from . import charts, discordauth, renderbudget, view
-from .panel import FINE, Part, Section
+from .panel import FINE, Part, Section, healthy_glyph, plain
 from .spark import bucket_layout, spark
 
 if TYPE_CHECKING:
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 COOLDOWN = 60.0  # seconds between requests from one user
+SENDING = 4
 MAX_SERIES = 4
 MODES = ("image", "rich", "text")
 GRAPH_COLS = 28  # as charts.section's text graphs
@@ -57,10 +58,13 @@ def available(samples: Sequence[charts.Row]) -> list[Series]:
                      for k in range(cores if cores > 1 else 0))]
 
 
-def matches(series: Sequence[Series], typed: str) -> list[discord.OptionChoice]:
+def matches(series: Sequence[Series], typed: str,
+            allowed: Callable[[str], bool] = lambda _: True) -> list[discord.OptionChoice]:
     q = typed.strip().lower()
-    hits = [discord.OptionChoice(s.name, s.key) for s in series if q in s.key or q in s.name.lower()]
-    return hits[:24] + ([discord.OptionChoice("list -- show every option", LIST)] if LIST.startswith(q) else [])
+    hits = [discord.OptionChoice(s.name, s.key) for s in series
+            if (q in s.key or q in s.name.lower()) and allowed(s.key)]
+    return hits[:24] + ([discord.OptionChoice("list -- show every option", LIST)] if LIST.startswith(q)
+                        and allowed(LIST) else [])
 
 
 def options(series: Sequence[Series], window: int) -> str:
@@ -119,12 +123,12 @@ def section(s: Series, r: list, window: int, now: float) -> Section:
         return Section(KEY, title, [], note="No samples in this span.", stamp=True)
     bucket, cols = bucket_layout(window, GRAPH_COLS)
     graph = spark(vals, cols, start=now - window, end=now, bucket=bucket)
-    nums = [v for _, v in vals]
+    nums = [v for _, v in vals if math.isfinite(v)]
 
     def m(v: float) -> str:
         return charts._measure(v, s.unit)
-    stats = [(FINE, ("Now", m(nums[-1]))), (FINE, ("Peak", m(max(nums)))), (FINE, ("Low", m(min(nums)))),
-             (FINE, ("Average", m(sum(nums) / len(nums))))]
+    stats = [(FINE, ("Now", m(vals[-1][1]))), (FINE, ("Low", m(min(nums, default=math.nan)))),
+             (FINE, ("Average", m(sum(nums) / len(nums) if nums else math.nan)))]
     return Section(KEY, title, [Part([(FINE, (graph,))], f"Last {charts.span(window)}", cut=None, only="text"),
                                 Part([*stats, (FINE, ("Trend", graph))], grid=True, only="embed"),
                                 Part(stats, "Values", only="text")], stamp=True)
@@ -146,41 +150,48 @@ def payload(embeds: list[discord.Embed], png: bytes | None) -> dict[str, Any]:
             "allowed_mentions": discord.AllowedMentions.none()}
 
 
-async def deliver(ctx: discord.ApplicationContext, embeds: list[discord.Embed], png: bytes | None) -> str:
+async def deliver(bot: Bot, ctx: discord.ApplicationContext, embeds: list[discord.Embed], png: bytes | None) -> str:
+    from .commands import denied
+
     try:
         await ctx.author.send(**payload(embeds, png))
     except discord.Forbidden:
+        if await denied(bot, ctx, fresh=True):
+            return "permission changed"
         await ctx.respond("I cannot DM you (your DMs are closed to this server), so here it is privately.",
                           ephemeral=True, **payload(embeds, png))
         return "ephemeral fallback"
-    except (discord.HTTPException, discordauth.Blocked):
-        log.exception("chartgen DM failed")
+    except (discord.HTTPException, discordauth.Blocked) as e:
+        log.error("chartgen DM failed: %s", type(e).__name__)
         await ctx.respond("That did not work. The details are in the bot log.", ephemeral=True)
         return "error"
     except TimeoutError:
+        log.warning("chartgen DM not sent: rate budget full")
         await ctx.respond("The Discord rate budget is full right now. Try again in a few minutes.", ephemeral=True)
-        return "error"
-    await ctx.respond("Sent to your DMs.", ephemeral=True)
+        return "rate budget full"
     return "sent to DM"
 
 
 def audit_line(series: Sequence[str], span: str, mode: str, outcome: str) -> str:
     fields = (("series", ",".join(value for value in series if value.strip()), 200),
               ("span", span, 32), ("mode", mode, 16), ("outcome", outcome, 40))
-    return "/chartgen " + " ".join(f"{name}={' '.join(value.split())[:limit] or '-'}" for name, value, limit in fields)
+    return "/chartgen " + " ".join(f"{name}={plain(value, limit) or '-'}" for name, value, limit in fields)
 
 
 def register(bot: Bot) -> None:
-    from .bot import denied
+    from .commands import autocomplete_filter, denied, floor
 
     last: dict[int, float] = {}
+    sending: set[int] = set()
     busy = asyncio.Lock()  # ponytail: one render at a time bot-wide, a semaphore if one is too few
 
     async def series_choices(actx: discord.AutocompleteContext) -> list[discord.OptionChoice]:
-        return matches(available(bot.history.samples), str(actx.value or ""))
+        return matches(available(bot.history.samples), str(actx.value or ""), autocomplete_filter(bot, actx))
 
     async def spans(actx: discord.AutocompleteContext) -> list[str]:
-        return charts.span_choices(str(actx.value or ""), bot.cfg.history_days * charts.DAY)
+        allowed = autocomplete_filter(bot, actx)
+        return [span for span in charts.span_choices(str(actx.value or ""), bot.cfg.history_days * charts.DAY)
+                if allowed(span)]
 
     hint = 'Type to filter, or pick "list" to see every option'
 
@@ -195,9 +206,10 @@ def register(bot: Bot) -> None:
     @discord.option("span", str, description="5m to 7d, like 45m or 6h", autocomplete=spans,
                     required=False, default="")
     @discord.option("mode", str, description="How to draw it", choices=list(MODES), required=False, default="image")
+    @floor("view")
     async def chartgen(ctx: discord.ApplicationContext, series1: str, series2: str = "", series3: str = "",
                        series4: str = "", span: str = "", mode: str = "image") -> None:
-        if await denied(bot, ctx, "view"):
+        if await denied(bot, ctx):
             return
         outcome = "error"
         audit_span = span if span.strip() else charts.span(bot.window)
@@ -222,19 +234,37 @@ def register(bot: Bot) -> None:
                 await ctx.respond(f"You can request another chart in {math.ceil(wait)} seconds.", ephemeral=True)
                 outcome = "cooldown"
                 return
-            if busy.locked():
+            if ctx.author.id in sending:
+                await ctx.respond("Your last chart is still on its way.", ephemeral=True)
+                outcome = "in flight"
+                return
+            if busy.locked() or len(sending) >= SENDING:
                 await ctx.respond("Another chart is rendering. Try again in a few seconds.", ephemeral=True)
                 outcome = "busy"
                 return
             async with busy:
                 for user in [u for u, t in last.items() if t + COOLDOWN <= now_m]:
                     del last[user]
-                last[ctx.author.id] = now_m
                 await ctx.defer(ephemeral=True)
                 now = time.time()
                 picked = [(known[k], rows(samples, known[k], window, now)) for k in wanted]
-                embeds, png = await asyncio.to_thread(build, picked, window, now, mode, bot.tz, 3 * bot.cfg.interval)
-                outcome = await deliver(ctx, embeds, png)
+                with healthy_glyph(bot.cfg.green_ok):
+                    embeds, png = await asyncio.to_thread(build, picked, window, now, mode, bot.tz,
+                                                          3 * bot.cfg.interval)
+                sending.add(ctx.author.id)
+            try:
+                if await denied(bot, ctx, fresh=True):
+                    outcome = "permission changed"
+                    return
+                outcome = await deliver(bot, ctx, embeds, png)
+            finally:
+                sending.discard(ctx.author.id)
+            if outcome in {"sent to DM", "ephemeral fallback"}:
+                last[ctx.author.id] = time.monotonic()
         finally:
+            log.info("chartgen: %s, %d series", outcome, sum(bool(s.strip()) for s in (series1, series2, series3,
+                                                                                    series4)))
             await bot.audit(ctx.author, audit_line((series1, series2, series3, series4),
                                                   audit_span, mode, outcome))
+        if outcome == "sent to DM":
+            await ctx.respond("Sent to your DMs.", ephemeral=True)

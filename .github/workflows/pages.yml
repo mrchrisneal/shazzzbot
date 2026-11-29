@@ -18,13 +18,13 @@ concurrency:
 jobs:
   deploy:
     if: ${{ startsWith(github.server_url, 'https://github.com') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: Stage
@@ -45,6 +45,7 @@ jobs:
           }
           redirect https://github.com/mrchrisneal/shazzzbot/wiki "Shazzzbot wiki" site/docs/index.html
           redirect ../../ "Shazzzbot config editor" site/docs/demo/index.html
+          mkdir site/api && printf '{}\n' > site/api/config
       - name: Analytics (public site only)
         env:
           HOST: ${{ vars.PAGES_HOST }}

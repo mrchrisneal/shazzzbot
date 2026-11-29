@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from . import delivery, panel
+from . import delivery, panel, panelwork
 from .boards import Board, Message
 
 if TYPE_CHECKING:
@@ -71,6 +71,8 @@ async def ahead(bot: Bot) -> Prepared | None:
     started = time.monotonic()
     prepared = Prepared(at, await bot.collect(at), snapshot=bot._snapshot)
     bot.lead.observe("text", time.monotonic() - started)
+    if not panelwork.render_current(bot, prepared.snapshot):
+        return None
     for message in uploads:
         owner = cast(Board, message.owner or message)
         if owner.lock.locked():
@@ -84,4 +86,4 @@ async def ahead(bot: Bot) -> Prepared | None:
         bot.lead.observe("image", time.monotonic() - started)
     if (delay := at - time.time()) > 0:
         await hold(delay + LATE)
-    return prepared
+    return prepared if panelwork.render_current(bot, prepared.snapshot) else None

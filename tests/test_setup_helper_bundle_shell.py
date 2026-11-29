@@ -7,13 +7,21 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_helper_support import directory_mount_id
 from tools import build_helper
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v1.2.3"
+HELPER_HOME = Path("mnt/cache/appdata/home")
 MODULES = ("VERSION", "tools/__init__.py", "tools/setup_bundle.py", "tools/setup_artifacts.py", "tools/setup_files.py",
+           "tools/setup_helper_only.py", "tools/setup_helper_generation.py", "tools/setup_helper_legacy.py",
+           "tools/setup_helper.py", "tools/setup_ledger.py", "tools/setup_schedule.py", "tools/setup_transaction.py",
            "shazzzbot/__init__.py", "shazzzbot/helper/__init__.py", "shazzzbot/helper/constants.py",
-           "shazzzbot/helper/footprint.py", "shazzzbot/helper/files.py", "shazzzbot/helper/formats.py")
+           "shazzzbot/helper/footprint.py", "shazzzbot/helper/files.py", "shazzzbot/helper/formats.py",
+           "shazzzbot/helper/hooktrust.py", "shazzzbot/helper/artifact.py", "shazzzbot/helper/auth.py",
+           "shazzzbot/helper/generation_handoff.py", "shazzzbot/helper/generation_ready.py",
+           "shazzzbot/helper/generations.py", "shazzzbot/helper/installation.py",
+           "shazzzbot/helper/recovery_journal.py", "shazzzbot/helper/updates.py")
 HARNESS = r'''
 set -euo pipefail
 source "$SHELL_ROOT/tools/setup_helper_only.sh"
@@ -56,17 +64,31 @@ printf 'TAG=%s\nSTAGE=%s\nSHA=%s\n' "$HELPER_RELEASE_TAG" "$HELPER_STAGE" "$HELP
 def bundle_shell(tmp_path):
     local = tmp_path / "local"
     local.mkdir(mode=0o700)
-    build_helper.bundle(local, TAG, "a" * 40)
+    build_helper.bundle(local, TAG, "a" * 40, trust_format=1)
     work = tmp_path / "work"
+    pool = tmp_path / HELPER_HOME.parents[1]
+    (tmp_path / HELPER_HOME.parent).mkdir(parents=True, mode=0o700)
+    mountinfo = tmp_path / "mountinfo"
+    device = pool.stat().st_dev
+    mountinfo.write_text(
+        f"{directory_mount_id(pool)} 0 {os.major(device)}:{os.minor(device)} / {pool} rw - xfs fixture rw\n"
+    )
+    footprint_paths = (
+        ("WORK", "/tmp/shazzzbot-helper", work),
+        ("MNT", "/mnt", pool.parent),
+        ("MOUNTINFO", "/proc/self/mountinfo", mountinfo),
+        ("HOOK", "/boot/config/plugins/user.scripts/scripts/shazzzbot-helper/script", tmp_path / "hook/script"),
+    )
     source = tmp_path / "installer"
     for name in MODULES:
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         data = (ROOT / name).read_text()
         if name == "shazzzbot/helper/footprint.py":
-            before = 'WORK = Path("/tmp/shazzzbot-helper")'
-            assert before in data
-            data = data.replace(before, f"WORK = Path({str(work)!r})", 1)
+            for symbol, original, target in footprint_paths:
+                before = f'{symbol} = Path("{original}")'
+                assert before in data
+                data = data.replace(before, f"{symbol} = Path({str(target)!r})", 1)
         path.write_text(data)
         path.chmod(0o600)
     return local, source, work
@@ -77,7 +99,8 @@ def run_bundle(bundle_shell, *, operation="stage", version="", change=False):
     env = {**os.environ, "SHELL_ROOT": str(ROOT), "SETUP_HOME": str(source), "HELPER_BUNDLE": str(local),
            "WORK_ROOT": str(work), "VERSION_TAG": version, "HELPER_RELEASE_TAG": "", "HELPER_STAGE": "",
            "HELPER_EXPECTED": "", "HELPER_PREFLIGHT_DONE": "1", "DETECTED_PLATFORM": "unraid",
-           "OPERATION": operation, "CHANGE_TAG": str(int(change)), "HELPER_DIR": str(work.parent / "home")}
+           "OPERATION": operation, "CHANGE_TAG": str(int(change)),
+           "HELPER_DIR": str(work.parent / HELPER_HOME), "HOOK_DIR": str(work.parent / "hook")}
     return subprocess.run(["bash", "-c", HARNESS], env=env, input="", text=True, capture_output=True,
                           check=False, timeout=15)
 
@@ -103,7 +126,7 @@ def test_real_local_bundle_preflight_refuses_before_work_or_home_creation(bundle
     assert result.returncode != 0
     assert "invalid local helper bundle" in result.stderr
     assert "unexpected network" not in result.stderr and "unexpected Docker" not in result.stderr
-    assert not work.exists() and not (work.parent / "home").exists()
+    assert not work.exists() and not (work.parent / HELPER_HOME).exists()
 
 
 def test_real_helper_functions_stage_a_local_bundle_without_network_or_docker(bundle_shell):
@@ -117,9 +140,10 @@ def test_real_helper_functions_stage_a_local_bundle_without_network_or_docker(bu
     assert len(stages) == 1
     assert {path.name: path.read_bytes() for path in stages[0].iterdir()} == before
     with zipfile.ZipFile(stages[0] / "helper.pyz") as archive:
+        assert archive.read("TRUST_FORMAT") == b"1\n"
         assert archive.read("helper/formats.py") == (ROOT / "shazzzbot/helper/formats.py").read_bytes()
     assert {path.name: path.read_bytes() for path in local.iterdir()} == before
-    assert not (work.parent / "home").exists()
+    assert not (work.parent / HELPER_HOME).exists()
 
 
 def test_stage_revalidates_and_refuses_a_tag_changed_after_preflight(bundle_shell):
@@ -129,4 +153,4 @@ def test_stage_revalidates_and_refuses_a_tag_changed_after_preflight(bundle_shel
     assert json.loads((local / "helper-unraid.json").read_bytes())["version"] == "v1.2.4"
     stages = list(work.iterdir())
     assert len(stages) == 1 and list(stages[0].iterdir()) == []
-    assert not (work.parent / "home").exists()
+    assert not (work.parent / HELPER_HOME).exists()

@@ -76,14 +76,19 @@ try {
   globalThis.location = { href: "https://demo.example/demo/" };
   globalThis.caches = undefined;
   const fetched = [];
+  let localRuntime = false;
+  let framesText = '{"sets":{}}';
   const versionURL = new URL("../../VERSION", location.href).href;
   const packageURL = new URL("../../shazzzbot/__init__.py", location.href).href;
   globalThis.fetch = async (url, options) => {
     fetched.push(url);
-    if (options.method === "HEAD") return { ok: false };
+    if (options.method === "HEAD") return { ok: localRuntime };
     if (url === "manifest.json") return { ok: true, json: async () => ({ stamp: "test", vendor: [],
-      runtime: [{ url: "https://cdn.example/pyodide.mjs", name: "pyodide.mjs" }] }) };
+      runtime: [{ url: "https://cdn.example/pyodide.mjs", name: "pyodide.mjs", sha256: "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7" }] }) };
     if (url === "sources.json") return { ok: true, json: async () => ({ files: ["VERSION", "__init__.py"] }) };
+    if (String(url).endsWith("frames.json")) {
+      return { status: 200, headers: new Headers(), arrayBuffer: async () => new TextEncoder().encode(framesText).buffer };
+    }
     const text = url.endsWith("/schema.json")
       ? '{"format":1,"version":"test-version","sections":{"config":{}},"editor":{}}'
       : url.endsWith(".json") ? '{"sets":{}}' : url === versionURL ? "9.8.7\n" : "data";
@@ -101,6 +106,23 @@ try {
   assert(!fetched.includes(new URL("../../shazzzbot/VERSION", location.href).href));
   assert.equal(new TextDecoder().decode(loaded.files.VERSION), "9.8.7\n");
   assert.equal(timers.size, 0, "a stalled service worker falls back to uncached loading");
+  const asked = (name) => fetched.some((url) => String(url).endsWith("/" + name) || url === name);
+  assert(asked("frames.json"));
+  assert.deepEqual(loaded.data.frames, { sets: {} });
+  framesText = "null";
+  const broken = boot();
+  await flush();
+  [...timers.values()][0].callback();
+  await assert.rejects(broken, /frames.json is invalid/, "Pages never treats a null frames file as frame-free");
+  fetched.length = 0;
+  localRuntime = true;
+  const shipped = boot();
+  await flush();
+  [...timers.values()][0].callback();
+  const inBot = await shipped;
+  assert(!asked("frames.json"), "the shipped image has no prebuilt frames, so the bot never asks");
+  assert.equal(inBot.data.frames, null);
+  assert(asked("snapshots.json"));
   console.log("PASS boot metadata requests have a bounded deadline and abort on failure");
 } finally {
   globalThis.document = old.document;

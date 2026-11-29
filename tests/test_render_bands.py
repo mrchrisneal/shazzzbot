@@ -5,7 +5,7 @@ import pytest
 from PIL import Image
 
 from shazzzbot import panel, renderbudget, view
-from tests.test_forges import AT, maximum_forge_sections
+from tests.forgeskit import AT, maximum_forge_sections
 
 
 class Allocations:
@@ -43,7 +43,7 @@ def test_maximum_forge_renders_real_png_with_released_bands_inside_the_budget(mo
     allocations = Allocations(monkeypatch)
     png = view.image(section, now=AT)
     rendered = [(mode, size) for mode, size, _reference in allocations.records]
-    width, height = 1993, 3730
+    width, height = 1969, 5234
     assert view.K == renderbudget.SCALE == 2
     assert ("RGB", (width, height)) in rendered
     assert ("RGB", (width * view.K, height * view.K)) not in rendered

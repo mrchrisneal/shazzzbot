@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import configparser
 import os
 import re
 
@@ -38,12 +37,3 @@ def parse_cron(text: str) -> tuple[list[dict], dict[str, str]]:
                 jobs.append({"name": _name(comment, cmd), "cron": cron})
         comment = ""
     return jobs, runparts
-
-
-def smart_warnings(text: str) -> list[str]:
-    """One entry per SMART attribute Unraid's monitor raised on a disk not acknowledged, as its dashboard shows them."""
-    ini = configparser.ConfigParser(interpolation=None)
-    ini.read_string(text)
-    keys = [k.rpartition(".") for k in (ini["smart"] if ini.has_section("smart") else {})]
-    acked = {n for n, _, attr in keys if attr == "ack"}
-    return sorted(n for n, _, attr in keys if attr != "ack" and n not in acked)

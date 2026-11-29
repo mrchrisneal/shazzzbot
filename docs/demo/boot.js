@@ -45,6 +45,9 @@ export function boundedCache(cache) {
     put(url, response) {
       return within(() => cache.put(url, response), "Saving preview cache");
     },
+    delete(url) {
+      return within(() => cache.delete(url), "Clearing a changed cached asset");
+    },
   };
 }
 
@@ -128,10 +131,12 @@ async function worker(stamp) {
     await within(async () => {
       await navigator.serviceWorker.register("sw.js?v=" + stamp);
       await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller) {
+      const current = () => (navigator.serviceWorker.controller?.scriptURL || "").endsWith("sw.js?v=" + stamp);
+      const deadline = Date.now() + 3000;
+      while (!current() && Date.now() < deadline) {
         await new Promise((resolve) => {
           navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
-          setTimeout(resolve, 3000);
+          setTimeout(resolve, deadline - Date.now());
         });
       }
     }, "Starting service worker");
@@ -196,11 +201,15 @@ export async function boot() {
   }
   const own = await local("pyodide/pyodide.mjs");
   const base = own ? new URL("pyodide/", location.href).href : manifest.runtime[0].url.replace(/[^/]*$/, "");
+  if (!own && !manifest.runtime.every((r) => /^[0-9a-f]{64}$/.test(r.sha256 || ""))) {
+    throw new Error("the runtime manifest lacks the pinned hashes");
+  }
   const runtime = manifest.runtime.map((r) => ({ url: r.url.startsWith(base) || !own ? r.url : base + r.name,
-    bytes: r.bytes, cache: true, type: TYPES[r.name.split(".").pop()] }));
+    bytes: r.bytes, cache: true, type: TYPES[r.name.split(".").pop()], sha256: own ? undefined : r.sha256 }));
   const { files } = await json("sources.json");
   const sources = files.map((f) => ({ url: f === "VERSION" ? "../../VERSION" : "../../shazzzbot/" + f, name: f }));
-  const data = ["demo.toml", "snapshots.json", "frames.json", "schema.json"].map((url) => ({ url }));
+  const data = ["demo.toml", "snapshots.json", ...(own ? [] : ["frames.json"]), "schema.json"]
+    .map((url) => ({ url }));
   const vendor = manifest.vendor.map((v) => ({ url: v.path, bytes: v.bytes, cache: true, type: TYPES.js }));
   const assets = [...runtime, ...vendor, ...data, ...sources];
   const done = new Map();
@@ -208,10 +217,14 @@ export async function boot() {
     now: () => Date.now(), cache };
   await loadAll(assets, deps, done);
   const text = (url) => new TextDecoder().decode(done.get(url));
+  const frames = own ? null : JSON.parse(text("frames.json"));
+  if (!own && (typeof frames !== "object" || frames === null)) {
+    throw new Error("frames.json is invalid; reload the editor");
+  }
   return {
     base,
     files: Object.fromEntries(sources.map((s) => [s.name, done.get(s.url)])),
     data: { toml: text("demo.toml"), snapshots: JSON.parse(text("snapshots.json")),
-      frames: JSON.parse(text("frames.json")), schema: JSON.parse(text("schema.json")) },
+      frames, schema: JSON.parse(text("schema.json")) },
   };
 }

@@ -20,9 +20,10 @@ def test_private_files_and_config_defaults(setup, monkeypatch, tmp_path):
     assert cfg["flush_minutes"] == 60 and cfg["enabled"] == [] and secret == b"a" * 32
     assert cfg["log_file"] == str(config.parent / "helper.log")
     assert cfg["update_version"] == ""
+    assert cfg["profile"] == "full"
     key = config.parent / "api.key"
     key.chmod(0o700)
-    assert configuration.load_config(config, unraid.Unraid())[1] == secret
+    assert configuration.load_config(config, unraid.Unraid(), checking=True)[1] == secret
     key.chmod(0o644)
     with pytest.raises(ValueError, match="private file"):
         storage.private_read(key)
@@ -39,7 +40,7 @@ def test_private_files_and_config_defaults(setup, monkeypatch, tmp_path):
         storage.private_read(fifo)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     with pytest.raises(ValueError, match="root"):
-        configuration.load_config(config, unraid.Unraid())
+        configuration.load_config(config, unraid.Unraid(), checking=True)
 
 
 def test_private_file_owner_is_checked(setup, monkeypatch):
@@ -69,7 +70,35 @@ def test_invalid_config_fails_closed(setup, raw):
     error = TypeError if raw in ({"enabled": "vm"}, {"scripts": []}, {"_comment": 1},
                                  {"script_binaries": "bad"}) else ValueError
     with pytest.raises(error):
-        configuration.load_config(config, unraid.Unraid())
+        configuration.load_config(config, unraid.Unraid(), checking=True)
+
+
+@pytest.mark.parametrize("profile", [None, True, 1, "", "API", "unknown", []])
+def test_invalid_helper_profile_is_refused(setup, profile):
+    _, _, _, path = setup
+    path.write_text(json.dumps({"format": 1, "profile": profile}))
+    with pytest.raises(ValueError, match="^invalid helper profile$"):
+        configuration.load_config(path, unraid.Unraid(), checking=True)
+
+
+@pytest.mark.parametrize("family", ["container", "stack", "script", "userscript", "smart"])
+def test_api_profile_refuses_non_api_families_at_load(setup, family):
+    _, _, _, path = setup
+    path.write_text(json.dumps({"format": 1, "profile": "api", "enabled": [family]}))
+    with pytest.raises(ValueError, match=f"^family not allowed in api profile: {family}$"):
+        configuration.load_config(path, unraid.Unraid(), checking=True)
+
+
+@pytest.mark.parametrize("settings", [
+    {"scripts": {"backup": ["/usr/bin/true"]}},
+    {"script_binaries": ["/usr/bin/true"]},
+    {"userscript_allow": ["backup"]},
+])
+def test_api_profile_refuses_script_settings_at_load(setup, settings):
+    _, _, _, path = setup
+    path.write_text(json.dumps({"format": 1, "profile": "api", **settings}))
+    with pytest.raises(ValueError, match="^script settings not allowed in api profile$"):
+        configuration.load_config(path, unraid.Unraid(), checking=True)
 
 
 @pytest.mark.parametrize("version", [None, False, 1, "v1.2.3", "01.2.3", "1.2", "1.2.3-beta", "bad", "1.2.3\n"])
@@ -77,27 +106,28 @@ def test_update_version_rejects_noncanonical_root_config_values(setup, version):
     _, _, _, path = setup
     path.write_text(json.dumps({"format": 1, "update_version": version}))
     with pytest.raises(TypeError if not isinstance(version, str) else ValueError, match="update_version"):
-        configuration.load_config(path, unraid.Unraid())
+        configuration.load_config(path, unraid.Unraid(), checking=True)
 
 
 @pytest.mark.parametrize("version", ["", "0.0.0", "1.2.3"])
 def test_update_version_accepts_an_empty_or_canonical_target(setup, version):
     _, _, _, path = setup
     path.write_text(json.dumps({"format": 1, "update_version": version}))
-    assert configuration.load_config(path, unraid.Unraid())[0]["update_version"] == version
+    assert configuration.load_config(path, unraid.Unraid(), checking=True)[0]["update_version"] == version
 
 
 def test_config_scripts_and_key_validation(setup):
     _, _, _, config = setup
     config.write_text(json.dumps({"format": 1, "scripts": {"true": ["/usr/bin/true"]}}))
     with pytest.raises(ValueError, match="not approved"):
-        configuration.load_config(config, unraid.Unraid())
+        configuration.load_config(config, unraid.Unraid(), checking=True)
     config.write_text(json.dumps({"format": 1, "scripts": {"true": ["/usr/bin/true"]},
                                   "script_binaries": ["/usr/bin/true"]}))
-    assert configuration.load_config(config, unraid.Unraid())[0]["scripts"] == {"true": ["/usr/bin/true"]}
+    assert configuration.load_config(config, unraid.Unraid(), checking=True)[0]["scripts"] == {
+        "true": ["/usr/bin/true"]}
     (config.parent / "api.key").write_text("bad!")
     with pytest.raises(ValueError, match="openssl"):
-        configuration.load_config(config, unraid.Unraid())
+        configuration.load_config(config, unraid.Unraid(), checking=True)
 
 
 @pytest.mark.parametrize("argv", [[], "x", [1], ["/bin/echo", "\0"], ["relative"], ["/sbin/reboot"],
@@ -276,3 +306,71 @@ def test_wide_links_and_root_forced_writes_fail_closed(monkeypatch, global_optio
     else:
         asyncio.run(FLASH_CHECK())
     execute.assert_awaited_once_with(["/usr/bin/testparm", "-s"], 5, constants.MAX_UPDATE, errors=False)
+
+
+def test_normal_config_load_requires_the_hook_digest_and_hashes_its_parsed_bytes(setup, monkeypatch):
+    import hashlib
+
+    from shazzzbot.helper import footprint
+
+    _, _, _, path = setup
+    original = path.read_bytes()
+    expected = hashlib.sha256(original).hexdigest()
+    for digest in [None, "", "bad", "a" * 64]:
+        with pytest.raises(ValueError):
+            configuration.load_config(path, unraid.Unraid(), digest)
+    loaded, _ = configuration.load_config(path, unraid.Unraid(), expected)
+    assert loaded["_config_sha256"] == expected
+    read = footprint.read_at
+
+    def changed(fd, name, *args):
+        data = read(fd, name, *args)
+        if name == "config.json":
+            path.write_text('{"format":1,"_comment":"changed after the read"}')
+        return data
+
+    monkeypatch.setattr(footprint, "read_at", changed)
+    loaded, _ = configuration.load_config(path, unraid.Unraid(), expected)
+    assert loaded["_comment"] == "" and loaded["_config_sha256"] == expected
+    with pytest.raises(ValueError, match="config changed"):
+        footprint.guard(loaded)
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("checking", "invalid helper generation startup"),
+    ("pending", "helper generation recovery is pending"),
+    ("wrong-id", "invalid helper generation startup"),
+    ("same-digest", "provisional helper selector is already the commit selector"),
+])
+def test_generation_config_refuses_inconsistent_startup_pins(setup, case, reason):
+    import hashlib
+
+    from shazzzbot.helper import footprint, generations
+    from tools import build_helper, setup_schedule
+
+    cfg, _, _, config = setup
+    root, hook = config.parent, footprint.HOOK
+    build = root / "candidate.pyz"
+    pin = build_helper.build(build, trust_format=2)
+    data = config.read_bytes()
+    with footprint.open_home(root) as fd:
+        descriptor = generations.stage(fd, build.read_bytes(), data, pin, archive_format=2)
+    source = build_helper.entry_source(Path(__file__).resolve().parents[1] / "shazzzbot-helper-unraid.py")
+    pending = case in {"pending", "same-digest"}
+    selector = setup_schedule.generation_hook(root, hook, source, cfg["_install_id"], descriptor, None,
+                                              pending=pending)
+    storage.write_private(hook, selector)
+    footprint.record_identity(root, cfg["_install_id"])
+    options = {"checking": case == "checking", "generation": "a" * 32 if case == "wrong-id" else descriptor["id"]}
+    if case == "same-digest":
+        transactions = root / "transactions"
+        transactions.mkdir(mode=0o700)
+        marker = b"setup pending\n"
+        storage.write_private(transactions / "pending", marker)
+        options.update(provisional=hashlib.sha256(marker).hexdigest(),
+                       committed_hook=hashlib.sha256(selector).hexdigest())
+    identity = root / ".identity.json"
+    before = identity.read_bytes()
+    with pytest.raises(ValueError, match=f"^{reason}$"):
+        configuration.load_config(config, unraid.Unraid(), descriptor["config_sha256"], **options)
+    assert identity.read_bytes() == before and hook.read_bytes() == selector and config.read_bytes() == data

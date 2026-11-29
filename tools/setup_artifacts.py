@@ -12,12 +12,20 @@ from shazzzbot.helper.constants import version_number
 from tools.setup_files import opened, read_safe, write_safe
 
 MAX_SOURCE = 64 * 1024 * 1024
+MAX_FILES = 10000
+MAX_DOWNLOAD = 16 * 1024 * 1024
 MAX_UPDATE = 1024 * 1024
 PLATFORMS = ("unraid",)
 
 
 def release(path: Path, tag: str) -> dict:
-    value = formats.load(json.loads(read_safe(path)), "release manifest", 1)
+    return release_bytes(read_safe(path), tag)
+
+
+def release_bytes(raw: bytes, tag: str) -> dict:
+    if len(raw) > 65536:
+        raise ValueError("release manifest exceeds its size limit")
+    value = formats.load(json.loads(raw), "release manifest", 1)
     if set(value) != {"format", "version", "revision", "source_sha256", "helper_sha256", "image",
                                                    "platforms"}:
         raise ValueError("invalid release digest manifest")
@@ -96,7 +104,7 @@ def extract(path: Path, destination: Path, expected: str) -> None:
     total = 0
     with tarfile.open(path, "r:gz") as archive:
         entries = [item for item in archive.getmembers() if not (len(Path(item.name).parts) == 1 and item.isdir())]
-        if len(entries) > 10000:
+        if len(entries) > MAX_FILES:
             raise ValueError("release contains too many files")
         seen = set()
         for item in entries:

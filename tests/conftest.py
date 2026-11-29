@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from unittest.mock import AsyncMock
 
@@ -9,12 +10,30 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from shazzzbot import charts, schema
+from shazzzbot.collectors import LOGGERS
 from shazzzbot.helper import config as configuration
 from shazzzbot.helper import constants, footprint, platforms, updates
 from shazzzbot.helper import files as storage
 from shazzzbot.helper import server as service
 from shazzzbot.helper.platforms import unraid
-from tests.test_helper_support import archive_bytes, directory_mount_id
+from tests.test_helper_support import archive_bytes, directory_mount_id, hook_bytes
+
+
+@pytest.fixture(autouse=True)
+def close_chart_databases(monkeypatch):
+    opened = []
+    original = charts.History._open
+
+    def track(self, path):
+        db, rows = original(self, path)
+        opened.append(db)
+        return db, rows
+
+    monkeypatch.setattr(charts.History, "_open", track)
+    yield
+    for db in opened:
+        db.close()
 
 
 @pytest.fixture
@@ -35,6 +54,15 @@ def serve():
                 return await call(http, str(srv.make_url("")).rstrip("/"))
         return asyncio.run(go())
     return run
+
+
+@pytest.fixture(autouse=True)
+def restore_log_levels():
+    names = ("", "shazzzbot", "discord.http", *LOGGERS.values())
+    saved = {name: logging.getLogger(name).level for name in names}
+    yield
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
 
 
 @pytest.fixture(autouse=True)
@@ -86,8 +114,9 @@ def setup(tmp_path, tmp_path_factory, monkeypatch):
     policy = {"format": 1, "artifact": str(program), "config": str(config),
               "sha256": hashlib.sha256(program.read_bytes()).hexdigest()}
     storage.write_private(root / "policy.json", json.dumps(policy).encode())
+    storage.write_private(hook, hook_bytes(root, hook, config.read_bytes(), [policy["sha256"]]))
     footprint.record_identity(root, "b" * 32)
-    cfg, secret = configuration.load_config(config, unraid.Unraid())
+    cfg, secret = configuration.load_config(config, unraid.Unraid(), hashlib.sha256(config.read_bytes()).hexdigest())
     unraid.ensure_flash_safe.assert_awaited_once()
     return cfg, secret, program, config
 
@@ -96,3 +125,16 @@ def setup(tmp_path, tmp_path_factory, monkeypatch):
 def helper(setup, monkeypatch):
     cfg, secret, program, _ = setup
     return service.Helper(cfg, secret, program, unraid.Unraid())
+
+
+@pytest.fixture
+def api_mode(monkeypatch):
+    from dataclasses import replace
+
+    sources = ("files", "api")
+    monkeypatch.setattr(schema, "HOST_SOURCES", sources)
+    monkeypatch.setitem(schema.SCHEMAS["host"], "source", replace(schema.SCHEMAS["host"]["source"], choices=sources))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "transition(contract, released, current, kind): released contract evidence")

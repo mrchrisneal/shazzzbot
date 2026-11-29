@@ -1,0 +1,1 @@
+{"mounts": [{"Type": "bind", "Source": "/capture/install/compose-image/app/docker-proxy/haproxy.cfg", "Destination": "/usr/local/etc/haproxy/haproxy.cfg", "RW": false}, {"Type": "bind", "Source": "/capture/install/compose-image/docker.sock", "Destination": "/var/run/docker.sock", "RW": true}], "env": []}

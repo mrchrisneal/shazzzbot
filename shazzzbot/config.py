@@ -1,5 +1,6 @@
-"""Settings from a TOML file. Secrets come only from the environment (DISCORD_TOKEN, JELLYFIN_KEY, RELAY_*), so the
-file can be shared."""
+"""Settings from a TOML file. Secrets come only from the environment."""
+import ipaddress
+import logging
 import math
 import os
 import re
@@ -7,14 +8,15 @@ import tomllib
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, cast
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import forges as forge_config
-from . import helperclient, schema, taskstyle, ups
-from .helper import formats
+from . import helperclient, migrate, schema, taskstyle, unraidapi, ups
 from .relay import Relay
 from .services import Service, validate
 
+log = logging.getLogger(__name__)
 SECTIONS = schema.SECTIONS
 MODES = schema.MODES
 DEFAULT_THRESHOLDS = schema.threshold_defaults()
@@ -24,9 +26,18 @@ IMAGE_FLOOR = 75
 MAX_IMAGE_SPACING = 600.0
 # Flat Config attributes and where each lives in the TOML tables.
 PATHS = {
+    "vms_allow": ("vms", "allow"), "vms_states": ("vms", "states"),
+    "events_enabled": ("events", "enabled"), "events_shown": ("events", "shown"),
+    "events_notifications": ("events", "notifications"),
+    "collectors_disabled": ("collectors", "disabled"), "collectors_log_levels": ("collectors", "log_levels"),
     "history_days": ("history", "days"), "title": ("system", "title"), "subtitle": ("system", "subtitle"),
+    "host_source": ("host", "source"),
     "host_root": ("host", "root"), "emhttp": ("host", "emhttp"), "docker_proxy": ("host", "docker_proxy"),
+    "unraid_api_url": ("unraid_api", "url"), "unraid_api_tls_name": ("unraid_api", "tls_name"),
+    "unraid_api_tls_sha256": ("unraid_api", "tls_sha256"),
     "jellyfin_url": ("jellyfin", "url"), "ups": ("ups", "target"),
+    "jellyfin_allow_http": ("jellyfin", "allow_http"), "speedtest_allow_http": ("speedtest", "allow_http"),
+    "speedtest_url": ("speedtest", "url"), "speedtest_stale_hours": ("speedtest", "stale_hours"),
     "netdata_url": ("netdata", "url"), "netdata_ignore": ("netdata", "ignore"),
     "tasks_shown": ("tasks", "shown"), "tasks_ignore": ("tasks", "ignore"), "tasks_rename": ("tasks", "rename"),
     "service_columns": ("services", "columns"), "services_ignore": ("services", "ignore"),
@@ -72,25 +83,45 @@ class Config:
     config_format: int = schema.default("config", "config_format")
     audit_channel_id: int | None = schema.default("config", "audit_channel_id")
     commands_channel_id: int | None = schema.default("config", "commands_channel_id")
+    cleanup_hours: int = schema.default("config", "cleanup_hours")
     blowup_user_id: int = schema.default("config", "blowup_user_id")
     interval: int = schema.default("config", "interval")
     edit_every: int = schema.default("config", "edit_every")
     image_every: int = schema.default("config", "image_every")
     log_level: str = schema.default("config", "log_level")
     debug_hours: int = schema.default("config", "debug_hours")
+    vms_allow: list[str] = field(default_factory=lambda: schema.default("vms", "allow"))
+    vms_states: list[str] = field(default_factory=lambda: schema.default("vms", "states"))
+    events_enabled: bool = schema.default("events", "enabled")
+    events_shown: int = schema.default("events", "shown")
+    events_notifications: str = schema.default("events", "notifications")
+    collectors_disabled: list[str] = field(default_factory=lambda: schema.default("collectors", "disabled"))
+    collectors_log_levels: dict[str, str] = field(default_factory=lambda: schema.default("collectors", "log_levels"))
+    burst_commands: int = schema.default("config", "burst_commands")
+    burst_seconds: int = schema.default("config", "burst_seconds")
     history_days: int = schema.default("history", "days")
     title: str = schema.default("system", "title")
     subtitle: str = schema.default("system", "subtitle")
+    host_source: str = schema.default("host", "source")
     host_root: str = schema.default("host", "root")
     emhttp: str = schema.default("host", "emhttp")
     docker_proxy: str | None = schema.default("host", "docker_proxy")
+    unraid_api_url: str = schema.default("unraid_api", "url")
+    unraid_api_tls_name: str = schema.default("unraid_api", "tls_name")
+    unraid_api_tls_sha256: str = schema.default("unraid_api", "tls_sha256")
     state_file: str = schema.default("config", "state_file")
     timezone: str = schema.default("config", "timezone")
     green_ok: bool = schema.default("config", "green_ok")
     netdata_url: str = schema.default("netdata", "url")
     netdata_ignore: list[str] = field(default_factory=lambda: schema.default("netdata", "ignore"))
     jellyfin_url: str = schema.default("jellyfin", "url")
+    jellyfin_allow_http: bool = schema.default("jellyfin", "allow_http")
     jellyfin_key: str = ""
+    speedtest_url: str = schema.default("speedtest", "url")
+    speedtest_allow_http: bool = schema.default("speedtest", "allow_http")
+    speedtest_stale_hours: int = schema.default("speedtest", "stale_hours")
+    speedtest_key: str = ""
+    speedtest_run_key: str = ""
     ups: str = schema.default("ups", "target")
     forges: list[forge_config.Settings] = field(default_factory=lambda: schema.default("config", "forges"))
     helper: helperclient.Settings | None = field(default_factory=lambda: schema.default("config", "helper"))
@@ -108,34 +139,36 @@ class Config:
     restart_allow: list[str] = field(default_factory=lambda: schema.default("restarts", "allow"))
     restart_groups: dict[str, list[str]] = field(default_factory=lambda: schema.default("restarts", "groups"))
     public_host: str = schema.default("services", "public_host")
-    relays: list[Relay] = field(default_factory=list)  # from RELAY_URL, RELAY_KEY, RELAY_FINGERPRINT (+ _2, _3..)
+    relays: list[Relay] = field(default_factory=list)
     node_updates: dict[str, dict[str, str]] = field(default_factory=lambda: schema.default("config", "node_updates"))
     preview: Preview | None = field(default_factory=lambda: schema.default("config", "preview"))
 
 
-def _format(raw: dict) -> None:
-    current = schema.default("config", "config_format")
-    found = raw.get("config_format")
-    try:
-        formats.load({"format": found}, "configuration", current)
-    except formats.FormatError:
-        if type(found) is int and 0 < found < current:
-            raise formats.FormatError("configuration format is unsupported; run setup.sh --action migrate") from None
-        raise
-
-
 # Path comes from the operator's config, not from a Discord user or the network. reviewed 2026-11
 # bearer:disable python_lang_path_traversal
-def load(path: str) -> Config:
+def read(path: str) -> str:
     try:
-        with open(path, "rb") as f:
-            raw = tomllib.load(f)
+        with open(path, encoding="utf-8") as f:
+            return f.read()
     except (FileNotFoundError, IsADirectoryError):
         raise SystemExit(f"{path} is missing (Docker makes an empty folder in its place). Copy config.example.toml "
                          "to config.toml beside compose.yaml, delete any config.toml folder, and start again") from None
+
+
+def load(path: str) -> Config:
+    return loads(read(path), path)
+
+
+def loads(text: str, path: str = "config.toml") -> Config:
+    try:
+        raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise SystemExit(f"{path}: {e}") from None
-    _format(raw)
+    raw, notes = migrate.config(raw)
+    for note in notes:
+        log.warning("%s: %s; edit config.toml to match", path, note)
+    if "node_updates" in raw:
+        raw["node_updates"] = migrate.update_keys(raw["node_updates"])
     token = os.environ.get("DISCORD_TOKEN", "")
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set")
@@ -154,11 +187,12 @@ def load(path: str) -> Config:
     output_raw = raw.pop("outputs")
     th = _thresholds(raw.pop("thresholds", {}), path)
     cfg = Config(token=token, outputs=[], jellyfin_key=os.environ.get("JELLYFIN_KEY", "").strip(),
+                 speedtest_key=os.environ.get("SPEEDTEST_KEY", "").strip(),
+                 speedtest_run_key=os.environ.get("SPEEDTEST_RUN_KEY", "").strip(),
                  relays=_relays(), thresholds=th,
                  services=validate(raw.pop("services", [])), forges=forge_config.validate(raw.pop("forges", [])),
                  helper=helperclient.validate(raw.pop("helper", None)),
                  tasks=taskstyle.validate(raw.pop("tasks", {})), preview=_preview(raw.pop("preview", None)), **raw)
-    _reject_external(cfg.order, f"{path}: order")
     schema.validate_field("config", "order", cfg.order, f"{path}: order")
     cfg.outputs = _outputs(output_raw, cfg, path)
     _check(cfg, path)
@@ -192,7 +226,7 @@ def model(c: Config) -> dict:
 
 
 def _thresholds(raw: object, path: str) -> dict[str, tuple[float, float]]:
-    schema.validate("thresholds", raw, path)
+    schema.validate("thresholds", raw, f"{path}: thresholds")
     values = schema.default("config", "thresholds")
     values.update(cast(dict[str, Any], raw))
     out = {}
@@ -202,11 +236,6 @@ def _thresholds(raw: object, path: str) -> dict[str, tuple[float, float]]:
         else:
             out[name] = (float(value[0]), float(value[1]))
     return out
-
-
-def _reject_external(value: object, name: str) -> None:
-    if isinstance(value, (dict, list)) and "external" in value:
-        raise SystemExit(f"{name}: 'external' is merged into 'services'; use 'services' instead")
 
 
 def _outputs(raw: object, c: Config, path: str) -> list[Output]:
@@ -219,8 +248,6 @@ def _outputs(raw: object, c: Config, path: str) -> list[Output]:
         prefix = f"{path}: [[outputs]] entry {i}"
         if not isinstance(entry, dict):
             raise SystemExit(f"{prefix} must be a channel block")
-        _reject_external(entry.get("render"), f"{prefix}: render")
-        _reject_external(entry.get("sections"), f"{prefix}: sections")
         schema.validate("outputs", entry, prefix)
         channel = entry["channel"]
         if channel in seen:
@@ -234,44 +261,131 @@ def _outputs(raw: object, c: Config, path: str) -> list[Output]:
     return out
 
 
+RELAY_NAME = re.compile(r"RELAY(?:_([1-9][0-9]*))?")
+
+
+def relay_pair(value: str, name: str = "RELAY") -> Relay:
+    if not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value):
+        raise SystemExit(f"{name} must be one ASCII pairing value without spaces or control characters")
+    fields = value.split(",")
+    if len(fields) != 3 or not all(fields):
+        raise SystemExit(f"{name} needs exactly three nonempty comma-separated fields: URL,key,fingerprint")
+    url, key, fp = fields
+    return _relay_fields(url, key, fp, name)
+
+
+def _relay_fields(url: str, key: str, fp: str, name: str, *, suffix: str | None = None) -> Relay:
+    try:
+        parts = urlsplit(url)
+        if url != "https://" + parts.netloc or re.fullmatch(
+                r"(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}", parts.netloc) is None:
+            raise ValueError
+        host, port = parts.hostname or "", parts.port
+        if port is None or not 1 <= port <= 65535:
+            raise ValueError
+        if ":" in host or re.fullmatch(r"[0-9.]+", host):
+            ipaddress.ip_address(host)
+        elif len(host) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                        for label in host.removesuffix(".").split(".")):
+            raise ValueError
+    except ValueError:
+        if suffix is not None:
+            raise SystemExit(f"RELAY_URL{suffix} must use an HTTPS host and valid port with no path, query, fragment "
+                             "or credentials. Expose the relay at an HTTPS origin, then update the pairing and its "
+                             "node_updates key if configured.") from None
+        raise SystemExit(
+            f"{name} URL must be HTTPS with a valid host and port 1-65535, without other URL parts") from None
+    if re.fullmatch(r"[A-Za-z0-9_-]{32,}", key) is None:
+        if suffix is not None:
+            raise SystemExit(f"RELAY_KEY{suffix} needs at least 32 letters, digits, underscores or hyphens. "
+                             "Configure a replacement key on the relay first, then update the bot pairing.")
+        raise SystemExit(f"{name} key needs at least 32 letters, digits, underscores or hyphens")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", fp) is None:
+        if suffix is not None:
+            raise SystemExit(f"RELAY_FINGERPRINT{suffix} is invalid. "
+                             "Copy the SHA-256 fingerprint from the relay setup output.")
+        raise SystemExit(f"{name} fingerprint must be 64 hex digits")
+    return Relay(url, key, fp.lower())
+
+
 def _relays() -> list[Relay]:
-    """One relay per suffix: RELAY_URL, RELAY_KEY, RELAY_FINGERPRINT, then the same names ending _2, _3 and so on."""
-    sets: dict[str, dict[str, str]] = {}
-    for k, v in os.environ.items():
-        if (m := re.fullmatch(r"RELAY_(URL|KEY|FINGERPRINT)(_\d+)?", k)) and v.strip():
-            sets.setdefault(m[2] or "", {})[m[1]] = v.strip()
-    out = []
-    for sfx in sorted(sets, key=lambda s: int(s[1:] or 1)):
-        url, key, fp = (sets[sfx].get(k, "") for k in ("URL", "KEY", "FINGERPRINT"))
-        if not (url and key and fp):
-            raise SystemExit(f"RELAY_URL{sfx}, RELAY_KEY{sfx} and RELAY_FINGERPRINT{sfx} go together; "
-                             "copy all three from the relay's log")
-        fp = fp.replace(":", "").lower()
-        if not url.startswith("https://") or not re.fullmatch(r"[0-9a-f]{64}", fp):
-            raise SystemExit(
-                f"RELAY_URL{sfx} must start with https:// and RELAY_FINGERPRINT{sfx} must be 64 hex digits")
-        out.append(Relay(url, key, fp))
-    return out
+    environ = dict(os.environ)
+    legacy, notes = migrate.v1_relays(environ)
+    names = []
+    for name in dict.fromkeys((*environ, *legacy)):
+        if name == "RELAY" or name.startswith("RELAY_") and name not in {
+                "RELAY_ALLOW", "RELAY_BIND", "RELAY_DIR", "RELAY_KEYS"} and not migrate.V1_RELAY.fullmatch(name):
+            match = RELAY_NAME.fullmatch(name)
+            if match is None or match[1] == "1":
+                raise SystemExit("Use RELAY or RELAY_N, with a decimal N >= 2 and no leading zeros")
+            if name in legacy or environ[name]:
+                suffix = match[1] or "1"
+                names.append((len(suffix), suffix, name))
+    relays = []
+    for _, _, name in sorted(names):
+        if name in legacy:
+            suffix, url, key, fp = legacy[name]
+            relays.append(_relay_fields(url, key, fp, name, suffix=suffix))
+        else:
+            relays.append(relay_pair(environ[name], name))
+    for note in notes:
+        log.warning("%s", note)
+    return relays
 
 
 def _check(c: Config, path: str) -> None:
-    _reject_external(c.order, f"{path}: order")
     schema.validate("config", model(c), path)
 
     errors = []
+    if c.guild_id in c.perms.get("admin", {}).get("roles", []):
+        errors.append("perms.admin: everyone role is not allowed")
+    try:
+        for name in c.vms_allow:
+            helperclient.target_name(name)
+    except ValueError:
+        errors.append("vms.allow needs valid exact VM names, with no leading minus, controls or slash")
     try:
         ZoneInfo(c.timezone)
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         errors.append(f"timezone must be a name like \"America/Los_Angeles\", got {c.timezone!r}")
     if c.jellyfin_url and not c.jellyfin_key:
         errors.append("jellyfin.url needs JELLYFIN_KEY in .env (Jellyfin Dashboard, API Keys)")
+    if c.speedtest_url and not c.speedtest_key:
+        errors.append("speedtest.url needs SPEEDTEST_KEY in .env (Speedtest Tracker, API Tokens)")
+    if c.speedtest_run_key and not c.speedtest_url:
+        errors.append("SPEEDTEST_RUN_KEY needs a nonempty [speedtest] url")
+    if c.unraid_api_url:
+        try:
+            unraidapi.settings(c.unraid_api_url, c.unraid_api_tls_name, c.unraid_api_tls_sha256)
+        except ValueError as error:
+            errors.append(str(error))
+    elif c.host_source == "api":
+        errors.append("host.source = api needs unraid_api.url")
+    elif c.unraid_api_tls_name or c.unraid_api_tls_sha256:
+        errors.append("Unraid API TLS overrides need unraid_api.url")
+    for name, url, allowed in (("jellyfin", c.jellyfin_url, c.jellyfin_allow_http),
+                               ("speedtest", c.speedtest_url, c.speedtest_allow_http)):
+        if not url:
+            continue
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError
+        except ValueError:
+            errors.append("Set jellyfin.url to an absolute HTTPS URL, or remove it to disable Jellyfin checks."
+                          if name == "jellyfin" else f"{name}.url must be an absolute HTTP or HTTPS URL")
+        else:
+            if parsed.scheme == "http" and not allowed:
+                errors.append("jellyfin.url uses HTTP. Set it to an HTTPS URL, or set allow_http = true under "
+                              "[jellyfin] to send the key over HTTP." if name == "jellyfin" else
+                              f"{name}.url needs HTTPS or an explicit allow_http = true")
     try:
         if c.ups != "":
             ups.target(c.ups)
     except ValueError:
         errors.append("ups.target must be name@host[:port], with a port from 1 to 65535; IPv6 hosts need brackets")
     if c.public_host and not c.relays:
-        errors.append("services.public_host needs a relay: set RELAY_URL, RELAY_KEY and RELAY_FINGERPRINT in .env")
+        errors.append("services.public_host needs a relay: set RELAY in .env")
     if errors:
         raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
     _node_updates(c, path)
@@ -280,7 +394,7 @@ def _check(c: Config, path: str) -> None:
 def _node_updates(c: Config, path: str) -> None:
     allowed = {"bot", "helper", *(r.url for r in c.relays)}
     if not isinstance(c.node_updates, dict) or set(c.node_updates) - allowed:
-        raise SystemExit(f"{path}: node_updates keys must be bot, helper, or a configured RELAY_URL")
+        raise SystemExit(f"{path}: node_updates keys must be bot, helper, or a configured relay URL")
     for key, entry in c.node_updates.items():
         prefix = f"{path}: node_updates.{key}"
         schema.validate("node_update", entry, prefix)

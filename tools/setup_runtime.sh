@@ -1,5 +1,7 @@
 # shellcheck shell=bash
 
+GUARD_DOCKER_GROUP=0
+
 bounded() {
   local seconds="$COMMAND_TIMEOUT" rc
   if [ "$RECOVERY_END" -gt 0 ]; then
@@ -12,17 +14,35 @@ bounded() {
     [ "$remaining" -gt 0 ] || { warn "request deadline reached"; return 124; }
     [ "$seconds" -le "$remaining" ] || seconds="$remaining"
   fi
-  if command timeout --foreground --signal=TERM --kill-after=5 "$seconds" "$@" 9>&-; then return 0; else rc=$?; fi
+  if [ "${GUARD_DOCKER_GROUP:-0}" = 1 ]; then
+    if command python3 -I -B "$SETUP_HOME/tools/setup_docker_guard.py" "$seconds" "$@"; then return 0; else rc=$?; fi
+  elif [ "${HOLD_LOCK:-0}" = 1 ]; then
+    if command timeout --foreground --signal=TERM --kill-after=5 "$seconds" "$@"; then return 0; else rc=$?; fi
+  elif command timeout --foreground --signal=TERM --kill-after=5 "$seconds" "$@" 9>&-; then return 0; else rc=$?; fi
   warn "${1##*/} failed (exit $rc)"
   return "$rc"
 }
 
 docker() { bounded docker "$@"; }
+held_docker() { HOLD_LOCK=1 bounded docker "$@"; }
+guarded_docker() { GUARD_DOCKER_GROUP=1 docker "$@"; }
 git() {
   GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=30 GIT_TERMINAL_PROMPT=0 \
     bounded nice -n 19 ionice -c3 git "$@"
 }
 curl() { bounded curl "$@"; }
+
+docker_socket_gid() {
+  local info mode gid
+  local error='Docker socket must be a Unix socket with group read and write permissions'
+  if ! info="$(stat -Lc '%f %g' -- "$1" 2>/dev/null)" || ! read -r mode gid <<< "$info" \
+      || [[ ! "$mode" =~ ^[0-9a-fA-F]{1,8}$ || ! "$gid" =~ ^(0|[1-9][0-9]{0,9})$ ]] \
+      || (( (16#$mode & 0170060) != 0140060 || gid >= 4294967295 )); then
+    printf '%s: %s\n' "$error" "$1" >&2
+    return 1
+  fi
+  printf '%s\n' "$gid"
+}
 
 sanitize_environment() {
   local name

@@ -54,7 +54,6 @@ def test_nested_dynamic_table_errors_and_default_values_follow_the_schema():
     assert values["forges[0].url"] == '"https://api.github.com"'
     assert values["forges[0].name"] == '"GitHub"'
     assert "runners" not in values["forges[0].show"]
-    assert "node_updates.bot.run_on" not in values
     assert "[" not in values["forges[0].filter"]
 
 

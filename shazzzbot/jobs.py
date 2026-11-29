@@ -1,24 +1,26 @@
 """Host maintenance tasks and container schedules, plus parity and mover state."""
 import re
 import shlex
-from collections.abc import Sequence
-from datetime import date, datetime, timedelta, tzinfo
+from collections.abc import Iterable, Sequence
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from fnmatch import fnmatch
 
 from . import taskstyle, tasktimes
 from .docker import Container
-from .panel import FINE, NOTE, WARNING, Part, Section, clip
-from .unraid import Array
+from .panel import CONT, FINE, NOTE, WARNING, Part, Section, clip
+from .unraid import Array, Parity
 
 SHOWN = 20
+WEEK_CAP = 50
 STALE = 300
 MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 WEEKDAYS = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
 # Host processes that mean a maintenance job is running.
-PROCS = {"bunker": "File integrity check", "btrfs": "Btrfs scrub", "btrfs_scrub": "Btrfs scrub", "fstrim": "SSD trim",
-         "ssd_trim": "SSD trim", "mover": "Mover", "move": "Mover", "xfs_fsr": "XFS defrag",
-         "user-script.sh": "VM backup"}  # host command names
+PROCS = {"bunker": "File integrity check", "btrfs scrub": "Btrfs scrub", "btrfs balance": "Btrfs balance",
+         "btrfs_scrub": "Btrfs scrub", "fstrim": "SSD trim", "ssd_trim": "SSD trim", "mover": "Mover", "move": "Mover",
+         "xfs_fsr": "XFS defrag", "user-script.sh": "VM backup"}  # host command names
 Active = tuple[float | None, str, int]  # (elapsed seconds or None, name, level)
+SEVERE = ("Data rebuild", "Parity sync")  # array operations that run without full parity protection
 # Names derived from Unraid's own cron comments.
 NAMES = {
     "Btrfs balance cache": "Cache balance", "Btrfs scrub cache": "Cache scrub", "TRIM": "SSD trim",
@@ -69,6 +71,8 @@ def next_run(expr: str, after: datetime) -> datetime | None:
         for h in hours:
             for m in mins:
                 t = datetime(d.year, d.month, d.day, h, m, tzinfo=after.tzinfo)
+                if t.tzinfo:
+                    t = t.astimezone(UTC).astimezone(t.tzinfo)  # a time skipped by a clock change moves past it
                 if t > after:
                     return t
     return None
@@ -139,18 +143,33 @@ def container_jobs(containers: Sequence[Container]) -> list[dict[str, str]]:
     return out
 
 
+def _first(job: dict, now: datetime) -> datetime | None:
+    """Next run, or None for a bad cron or a job that fires more than once an hour (noise)."""
+    try:
+        first = next_run(job["cron"], now)
+        second = next_run(job["cron"], first) if first else None
+    except (KeyError, ValueError):
+        return None
+    return None if first is None or second and second - first < timedelta(hours=1) else first
+
+
 def upcoming(jobs: list[dict], now: datetime) -> list[tuple[datetime, str]]:
-    """Soonest run per job. Jobs that fire more than once an hour are noise and are left out."""
-    out = []
-    for j in jobs:
-        try:
-            first = next_run(j["cron"], now)
-            second = next_run(j["cron"], first) if first else None
-        except (KeyError, ValueError):
-            continue
-        if first and not (second and second - first < timedelta(hours=1)):
-            out.append((first, j["name"]))
-    return sorted(out)
+    """Soonest run per job."""
+    return sorted((first, j["name"]) for j in jobs if (first := _first(j, now)))
+
+
+def week(data: dict, now: datetime, ignore: list[str], rename: dict[str, str],
+         containers: Sequence[Container] = ()) -> tuple[list[tuple[datetime, str]], int]:
+    """Every run before now + 7 days, soonest first and capped at WEEK_CAP, and how many were left out."""
+    end, runs = now + timedelta(days=7), []
+    for j in [*data.get("jobs", []), *container_jobs(containers)]:
+        name = j.get("name", "")
+        t = _first(j, now) if _shown(name, ignore, rename) else None
+        while t is not None and t < end:
+            runs.append((t, display(name, rename)))
+            t = next_run(j["cron"], t)
+    runs.sort()
+    return runs[:WEEK_CAP], max(0, len(runs) - WEEK_CAP)
 
 
 def _rows(items: list[tuple[float | None, str, int]],
@@ -167,82 +186,181 @@ def _rows(items: list[tuple[float | None, str, int]],
 def _last_names(last: dict[str, float], rename: dict[str, str]) -> dict[str, float]:
     names: dict[str, list[float]] = {}
     for raw, seconds in last.items():
-        names.setdefault(display(raw, rename), []).append(seconds)
+        if not raw.startswith(tasktimes.NATIVE):
+            names.setdefault(display(raw, rename), []).append(seconds)
     return {name: seconds[0] for name, seconds in names.items() if len(seconds) == 1}
+
+
+def _native_mover(durations: dict[str, float], last: dict[str, float], a: Array | None) -> None:
+    if a and a.mover:
+        durations.pop("Mover", None)
+        if tasktimes.MOVER in last:
+            durations["Mover"] = last[tasktimes.MOVER]
 
 
 def _shown(name: str, ignore: list[str], rename: dict[str, str]) -> bool:
     return not any(fnmatch(n, pat) for pat in ignore for n in (name, display(name, rename)))
 
 
-def active(data: dict | None, a: Array | None, procs: frozenset[str], ts: float, ignore: list[str],
-           rename: dict[str, str]) -> list[Active]:
+def _op_name(p: Parity) -> str:
+    progress = "-" if p.pct is None else f"{p.pct:.0f}%"
+    suffix = " paused" if p.paused is True else " done" if p.paused is False and p.pct is not None else ""
+    return f"{p.label} - {progress}{suffix}"
+
+
+def _op_note(p: Parity) -> str:
+    parts = (["Correcting" if p.correcting else "No corrections"]
+             if p.label == "Parity check" and p.correcting is not None else [])
+    return ", ".join(parts + ([] if p.eta_s is None else ["ETA " + dur(p.eta_s)]))
+
+
+def active(data: dict | None, a: Array | None, procs: frozenset[str] | None, ts: float, ignore: list[str],
+           rename: dict[str, str], mover_elapsed: float | None = None) -> list[Active]:
     out: list[Active] = []
     if a and a.parity.running:
         p = a.parity
-        out.append((ts - p.started, f"Parity - {p.pct:.0f}% {'paused' if p.paused else 'done'}",
-                    WARNING if p.paused else FINE))
-    names = ["Mover"] * bool(a and a.mover) + [name for proc, name in PROCS.items() if proc in procs]
-    out += [(None, name, FINE) for name in dict.fromkeys(names)]
+        elapsed = None if p.started is None else ts - p.started
+        out.append((elapsed, _op_name(p), WARNING if p.paused or p.label in SEVERE else FINE))
+    names = ["Mover"] * bool(a and a.mover) + [name for proc, name in PROCS.items() if proc in (procs or ())]
+    out += [(mover_elapsed if name == "Mover" and a and a.mover else None, name, FINE)
+            for name in dict.fromkeys(names)]
     if data:
         out += [(ts - t, display(n, rename), FINE)
                 for n, t in sorted(data.get("running", {}).items(), key=lambda x: x[1]) if _shown(n, ignore, rename)]
     return out
 
 
-def colours(data: dict | None, a: Array | None, procs: frozenset[str], ts: float, ignore: list[str],
-            rename: dict[str, str], last: dict[str, float], settings: taskstyle.Settings) -> dict[str, int]:
+def colours(data: dict | None, a: Array | None, procs: frozenset[str] | None, ts: float, ignore: list[str],
+            rename: dict[str, str], last: dict[str, float], settings: taskstyle.Settings,
+            mover_elapsed: float | None = None) -> dict[str, int]:
     kinds = {display(name, rename): kind for name, kind in (data or {}).get("kinds", {}).items()}
-    if "bunker" in procs:
+    if procs is not None and "bunker" in procs:
         kinds[PROCS["bunker"]] = "file_integrity"
     previous = _last_names(last, rename)
-    running = active(data, a, procs, ts, ignore, rename)
+    _native_mover(previous, last, a)
+    running = active(data, a, procs, ts, ignore, rename, mover_elapsed)
     if a and a.parity.running:
-        name = running[0][1]
+        name = _op_name(a.parity)
         kinds[name] = "parity"
-        if "Parity check" in last:
+        if a.parity.label == "Parity check" and "Parity check" in last:
             previous[name] = last["Parity check"]
-    return {name: WARNING for elapsed, name, _ in running
-            if settings.yellow(elapsed, previous.get(name), kinds.get(name, ""))}
+    out = {name: WARNING for elapsed, name, _ in running
+           if settings.yellow(elapsed, previous.get(name), kinds.get(name, ""))}
+    if a and a.parity.running and a.parity.label in SEVERE:
+        out[_op_name(a.parity)] = WARNING
+    return out
 
 
 def soonest(data: dict | None, now: datetime, ignore: list[str],
-            rename: dict[str, str], containers: Sequence[Container] = ()) -> list[tuple[float, str]]:
+            rename: dict[str, str], containers: Sequence[Container] = (), *,
+            scheduled: Sequence[dict[str, str]] = ()) -> list[tuple[float, str]]:
     """(seconds until, display name) of upcoming jobs, soonest first."""
-    jobs = [j for j in [*(data or {}).get("jobs", []), *container_jobs(containers)]
+    jobs = [j for j in [*(data or {}).get("jobs", []), *container_jobs(containers), *scheduled]
             if _shown(j.get("name", ""), ignore, rename)]
     return [((t - now).total_seconds(), display(n, rename)) for t, n in upcoming(jobs, now)]
 
 
+def _integrity_parts(progress: dict | None) -> list[Part]:
+    if progress is None or not progress["disks"]:
+        return []
+    disks = progress["disks"]
+    done = sum(d["state"] == "done" for d in disks)
+    groups: list[list[tuple[int, tuple[str, ...]]]] = []
+    if progress["complete"]:
+        percent = sum(d["percent"] for d in disks) / len(disks)
+        etas = [d["eta"] for d in disks if d["state"] == "running"]
+        eta = dur(max(etas)) if etas and all(t is not None for t in etas) else "-"
+        groups.append([(FINE, (f"{percent:.1f}% - {done}/{len(disks)} disks done",)), (CONT, ("ETA " + eta,))])
+    else:
+        groups.append([(FINE, ("Partial data - per-disk progress only",))])
+    for disk in disks:
+        name = disk["disk"]
+        if disk["state"] == "done":
+            groups.append([(FINE, (f"{name} done",))])
+        else:
+            eta = dur(disk["eta"]) if disk["eta"] is not None else "-"
+            groups.append([(FINE, (f"{name} {disk['percent']:.1f}%",)), (CONT, ("ETA " + eta,))])
+    parts: list[Part] = []
+    rows: list[tuple[int, tuple[str, ...]]] = []
+    for group in groups:
+        if len(rows) + len(group) > 10:
+            parts.append(Part(rows, "File integrity progress" if not parts else "File integrity (continued)", cut=0))
+            rows = []
+        rows.extend(group)
+    parts.append(Part(rows, "File integrity progress" if not parts else "File integrity (continued)", cut=0))
+    return parts
+
+
 def tasks_section(data: dict | None, a: Array | None, tz: tzinfo, ignore: list[str],
-                  rename: dict[str, str], procs: frozenset[str] = frozenset(), shown: int = SHOWN,
+                  rename: dict[str, str], procs: frozenset[str] | None = frozenset(), shown: int = SHOWN,
                   containers: Sequence[Container] = (), last: dict[str, float] | None = None,
-                  required: bool = True, style: taskstyle.Settings | None = None) -> Section:
+                  required: bool = True, style: taskstyle.Settings | None = None,
+                  integrity: dict | None = None, *, scheduled: Sequence[dict[str, str]] = (),
+                  activity_known: bool | None = None, mover_elapsed: float | None = None) -> Section:
     now = datetime.now(tz)
     ts = now.timestamp()
     if data is not None and ts - data.get("generated", 0) > STALE:
         data = None
+        integrity = None
     known = last or {}
     durations = _last_names(known, rename)
-    if a and a.parity.running and "Parity check" in known:
-        durations[f"Parity - {a.parity.pct:.0f}% {'paused' if a.parity.paused else 'done'}"] = known["Parity check"]
+    native_mover = bool(a and a.mover) or bool(procs and {"mover", "move"} & procs)
+    op, note = (_op_name(a.parity), _op_note(a.parity)) if a and a.parity.running else ("", "")
+    native_eta = bool(op and a and (a.parity.paused or a.parity.eta_s is not None))
+    if op and a and a.parity.label == "Parity check" and "Parity check" in known:
+        durations[op] = known["Parity check"]
     running = []
     tones: list[tuple[int, ...]] = []
-    yellow = colours(data, a, procs, ts, ignore, rename, known, style or taskstyle.Settings())
-    for elapsed, name, lv in active(data, a, procs, ts, ignore, rename):
-        running.append((lv, (dur(elapsed) if elapsed is not None else "", clip(name, 30))))
+    yellow = colours(data, a, procs, ts, ignore, rename, known, style or taskstyle.Settings(), mover_elapsed)
+    tasks = active(data, a, procs, ts, ignore, rename, mover_elapsed)
+    if integrity and integrity["disks"]:
+        if "bunker" not in (procs or ()):
+            tasks.append((None, PROCS["bunker"], FINE))
+        if (style or taskstyle.Settings()).yellow(None, durations.get(PROCS["bunker"]), "file_integrity"):
+            yellow[PROCS["bunker"]] = WARNING
+    for elapsed, name, lv in tasks:
+        when = dur(elapsed) if elapsed is not None else "" if activity_known is None else "-"
+        running.append((lv, (when, clip(name, 30))))
         tones.append((yellow.get(name, FINE),) * 2)
-        if name in durations:
-            running.append((NOTE, ("", "Last took " + tasktimes.elapsed(durations[name]))))
+        if name == op and note:
+            running.append((NOTE, ("", note)))
+            tones.append(())
+        last_s = durations.get(name)
+        if name == "Mover" and native_mover:
+            native_mover, last_s = False, known.get(tasktimes.MOVER)
+        if last_s is not None:
+            took = "Last took " + tasktimes.elapsed(last_s)
+            left = None if elapsed is None or elapsed < 0 else last_s - elapsed
+            if left is not None and left >= 1 and not (name == op and native_eta):
+                eta = tasktimes.elapsed(left)
+                took += ", ETA " + ("" if eta.startswith(">") else "~") + eta
+            running.append((NOTE, ("", took)))
             tones.append(())
     head: list[tuple[int, tuple[str, ...]]] = []
-    soon = _rows([(t, n, FINE) for t, n in soonest(data, now, ignore, rename, containers)[:shown]], durations)
+    upcoming = soonest(data, now, ignore, rename, containers, scheduled=scheduled)
+    soon = _rows([(t, n, FINE) for t, n in upcoming[:shown]], durations)
     if data is None:
         head.append((WARNING if required else FINE, ("needs the shazzzbot helper",)))
+    if activity_known is None:
+        activity_known = procs is not None and (a is None or a.parity.running is not None)
     return Section("tasks", "Tasks", [
         Part(head, cut=None),
         Part(running, "Running (elapsed)", "rl", cut=1, colours=tones) if running
-        else Part([(FINE, ("idle",))], "Running (elapsed)", cut=None),
+        else Part([(FINE, ("idle" if activity_known else "-",))], "Running (elapsed)", cut=None),
+        *_integrity_parts(integrity),
         Part(soon, "Upcoming (starts in)", "rll", cut=1) if soon
         else Part([(FINE, ("none",))], "Upcoming (starts in)", cut=None)],
                    issues=[(lv, " ".join(cells).strip()) for lv, cells in head + running if lv > FINE])
+
+
+def running(data: dict | None, a: Array | None, procs: frozenset[str] | None, ts: float, ignore: list[str],
+            rename: dict[str, str]) -> dict[str, frozenset[str] | None]:
+    """Shown running task names per source, or None for a source that could not be read."""
+    def shown(names: Iterable[str]) -> frozenset[str]:
+        return frozenset(display(n, rename) for n in names if _shown(n, ignore, rename))
+    fresh = data is not None and ts - data.get("generated", 0) <= STALE
+    array = None if a is None or a.parity.running is None else shown(
+        [a.parity.label] * a.parity.running + ["Mover"] * bool(a.mover))
+    return {"array": array,
+            "procs": None if procs is None else shown(n for p, n in PROCS.items() if p in procs and n != "Mover"),
+            "helper": shown(data.get("running", {})) if data is not None and fresh else None}

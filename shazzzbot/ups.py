@@ -1,22 +1,26 @@
 """Unauthenticated, read-only NUT monitoring with bounded replies."""
 import asyncio
 import contextlib
+import errno
 import ipaddress
 import logging
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 TIMEOUT = 2.0
 MAX_BYTES = 8192
-VARIABLES = ("ups.status", "battery.charge", "battery.runtime", "ups.load")
+VARIABLES = ("ups.status", "battery.charge", "battery.runtime", "ups.load", "ups.realpower", "ups.realpower.nominal")
+MAX_WATTS = 100000
 STATUS = {"OL": "Online", "OB": "On battery", "LB": "Low battery", "HB": "High battery",
           "RB": "Replace battery", "CHRG": "Charging", "DISCHRG": "Discharging", "BYPASS": "Bypass",
           "CAL": "Calibrating", "OFF": "Off", "OVER": "Overloaded", "TRIM": "Trimming voltage",
           "BOOST": "Boosting voltage", "FSD": "Forced shutdown", "ALARM": "Alarm", "WAIT": "Waiting for data"}
 log = logging.getLogger(__name__)
+_failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,8 @@ class Reading:
     charge: float | None = None
     runtime: float | None = None
     load: float | None = None
+    watts: float | None = None
+    estimated: bool = False
 
     @property
     def words(self) -> str:
@@ -66,8 +72,13 @@ def parse(values: Mapping[str, str | None]) -> Reading:
     tokens = tuple(dict.fromkeys(raw.split()))
     if not tokens or len(raw) > 256 or any(not re.fullmatch(r"[A-Z][A-Z0-9_-]{0,31}", token) for token in tokens):
         return Reading()
+    load, measured = _number(values.get("ups.load"), 1000), _number(values.get("ups.realpower"), MAX_WATTS)
+    nominal = _number(values.get("ups.realpower.nominal"), MAX_WATTS)
+    estimate = load * nominal / 100 if measured is None and load is not None and nominal is not None else None
+    watts = measured if measured is not None else estimate if estimate is not None and estimate <= MAX_WATTS else None
     return Reading(tokens, _number(values.get("battery.charge"), 100),
-                   _number(values.get("battery.runtime"), 365 * 86400), _number(values.get("ups.load"), 1000))
+                   _number(values.get("battery.runtime"), 365 * 86400), load, watts,
+                   measured is None and watts is not None)
 
 
 def _reply(line: bytes, name: str, variable: str) -> str | None:
@@ -80,8 +91,18 @@ def _reply(line: bytes, name: str, variable: str) -> str | None:
     return match[1]
 
 
+def _category(error: Exception) -> str:
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return errno.errorcode.get(error.errno or 0, type(error).__name__)
+    return "malformed"
+
+
 async def read(endpoint: str) -> Reading:
+    global _failure
     writer = None
+    started = time.monotonic()
     try:
         name, host, port = target(endpoint)
         async with asyncio.timeout(TIMEOUT):
@@ -96,9 +117,18 @@ async def read(endpoint: str) -> Reading:
                 if count > MAX_BYTES:
                     raise ValueError("NUT reply exceeded the byte limit")
                 values[variable] = _reply(line, name, variable)
-            return parse(values)
+            reading = parse(values)
+        log.debug("UPS poll answered in %.0f ms", (time.monotonic() - started) * 1000)
+        if _failure is not None:
+            log.info("UPS monitoring recovered")
+        _failure = None
+        return reading
     except (OSError, TimeoutError, ValueError) as e:
-        log.warning("UPS monitoring failed: %s", e)
+        failure = _category(e)
+        log.debug("UPS poll failed (%s) in %.0f ms", failure, (time.monotonic() - started) * 1000)
+        if failure != _failure:
+            log.warning("UPS monitoring failed: %s", failure)
+        _failure = failure
         return Reading()
     finally:
         if writer is not None:

@@ -1,6 +1,6 @@
 timezone = "UTC"
 green_ok = false
-order = ["system", "history", "disks", "services", "docker", "apps", "tasks", "forges"]
+order = ["system", "history", "disks", "services", "docker", "apps", "vms", "tasks", "forges", "events"]
 
 [system]
 title = "Unraid System Info"
@@ -13,6 +13,7 @@ disks = "image"
 services = "image"
 docker = "image"
 apps = "image"
+vms = "image"
 tasks = "embed"
 forges = "image"
 

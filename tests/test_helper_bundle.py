@@ -1,6 +1,7 @@
 import hashlib
 import json
 import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,7 +24,9 @@ def sources(tmp_path):
     helper = root / "shazzzbot/helper"
     helper.mkdir(parents=True)
     (helper / "__init__.py").write_text("VERSION = '1.2.3'\n")
-    (root / ENTRY).write_text("print('Unraid launcher')\n")
+    for name in ("hooktrust.py", "recovery_journal.py", "generation_handoff.py"):
+        shutil.copy(ROOT / "shazzzbot/helper" / name, helper / name)
+    shutil.copy(ROOT / ENTRY, root / ENTRY)
     return root, helper
 
 
@@ -46,9 +49,12 @@ def test_bundle_is_reproducible_and_uses_fixed_files_without_privileged_reads(so
     assert value["version"] == TAG and value["revision"] == REVISION
     assert set(value["files"]) == {"helper.pyz", ENTRY}
     assert {p.name for p in first.parent.iterdir()} == {"helper.pyz", ENTRY, "helper-unraid.json"}
-    assert (first.parent / ENTRY).read_bytes() == (root / ENTRY).read_bytes()
+    assert (first.parent / ENTRY).read_bytes() == build_helper.entry_source(root / ENTRY)
     with zipfile.ZipFile(first.parent / "helper.pyz") as archive:
         assert archive.read("VERSION") == (ROOT / "VERSION").read_bytes()
+        # The 1.0.x updater rejects this root member before it touches the install, so its old --update path stays safe.
+        assert archive.read("TRUST_FORMAT") == b"2\n"
+        assert archive.read("helper/hooktrust.py") == (helper / "hooktrust.py").read_bytes()
     for name, record in value["files"].items():
         path = first.parent / name
         assert record == {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
@@ -66,8 +72,10 @@ def test_root_bundle_never_overwrites_or_chmods_its_source_entry(sources, monkey
         return actual_write(path, data)
 
     monkeypatch.setattr(Path, "write_bytes", write)
-    build_helper.bundle(root, TAG, REVISION, helper)
+    with pytest.raises(ValueError, match="output must differ from its source directory"):
+        build_helper.bundle(root, TAG, REVISION, helper)
     assert before == (entry.read_bytes(), entry.stat().st_mtime_ns, stat.S_IMODE(entry.stat().st_mode))
+    assert not (root / "helper.pyz").exists()
 
 
 @pytest.mark.parametrize("tag,revision", [("../bad", REVISION), ("1.2.3", REVISION), (TAG, "short"),
@@ -81,10 +89,10 @@ def test_bundle_rejects_unpinned_release_identity_before_writing(sources, tmp_pa
 
 
 @pytest.mark.parametrize("size", [0, 65537])
-def test_bundle_rejects_empty_or_oversize_entries(sources, tmp_path, size):
-    root, helper = sources
-    (root / ENTRY).write_bytes(b"x" * size)
-    with pytest.raises(ValueError, match="entry"):
+def test_bundle_rejects_empty_or_oversize_entries(sources, tmp_path, size, monkeypatch):
+    _, helper = sources
+    monkeypatch.setattr(build_helper, "entry_source", lambda *args: b"x" * size)
+    with pytest.raises(ValueError, match="entry exceeds its size limit"):
         build_helper.bundle(tmp_path / "output", TAG, REVISION, helper)
 
 
@@ -128,7 +136,7 @@ def test_bundle_script_entry_uses_default_project_sources(tmp_path, monkeypatch,
                                      "--revision", REVISION])
     runpy.run_path(str(ROOT / "tools/build_helper.py"), run_name="__main__")
     assert capsys.readouterr().out.strip() == str(tmp_path / "helper-unraid.json")
-    assert (tmp_path / ENTRY).read_bytes() == (ROOT / ENTRY).read_bytes()
+    assert (tmp_path / ENTRY).read_bytes() == build_helper.entry_source(ROOT / ENTRY)
 
 
 def test_bundle_direct_script_works_with_isolated_python(sources, tmp_path):

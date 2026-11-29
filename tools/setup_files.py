@@ -35,6 +35,11 @@ def opened(path: Path, *, directory: bool = False, create: bool = False, uid: in
                 from shazzzbot.helper.footprint import pool_ancestor
 
                 pool_parent = pool_ancestor(location)
+                if not pool_parent and len(path.parts) >= 5 and path.parts[3] == "appdata" \
+                        and re.fullmatch(r"disk[1-9][0-9]*", location.parts[2]):
+                    from tools.setup_data import array_ancestor
+
+                    pool_parent = array_ancestor(location)
             try:
                 child = os.open(part, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW |
                                 (os.O_DIRECTORY if is_dir else 0), dir_fd=fd)
@@ -140,6 +145,11 @@ def read_safe(path: Path, *, uid: int | None = None, private: bool = False) -> b
         return _read_fd(fd, private=private, uid=uid)[0]
 
 
+def read_with_info(path: Path) -> tuple[bytes, os.stat_result]:
+    with opened(path) as fd:
+        return _read_fd(fd)
+
+
 def write_at(rootfd: int, relative: str, data: bytes, uid: int | None = None,
              gid: int | None = None, mode: int = 0o600) -> None:
     if any(value is not None and (type(value) is not int or not 0 <= value < 2**32 - 1) for value in (uid, gid)) \
@@ -208,6 +218,31 @@ def inspect_file(path: Path, *, private: bool = False, uid: int | None = None) -
             raise ValueError(f"{path.name} must be owned by uid {owner} with mode 0600 (0700 on vfat)")
 
 
+def vfat(fd: int) -> bool:
+    from shazzzbot.helper.footprint import MOUNTINFO, _mount_id, _read
+
+    mount = str(_mount_id(fd)).encode()
+    for line in _read(MOUNTINFO).splitlines():
+        before, separator, after = line.partition(b" - ")
+        if before.split(maxsplit=1)[0:1] == [mount]:
+            return bool(separator) and after.split(maxsplit=1)[0:1] == [b"vfat"]
+    return False
+
+
+def private_env(path: Path, uid: int, *, relay: bool = False) -> bytes:
+    from tools.setup_config import has_api_key
+
+    with opened(path, uid=uid) as fd:
+        data, info = _read_fd(fd, private=True, uid=uid)
+        if has_api_key(data):
+            if relay:
+                raise ValueError("UNRAID_API_KEY is only for bot installs")
+            mode = stat.S_IMODE(info.st_mode)
+            if mode != 0o600 and not (mode == 0o700 and vfat(fd)):
+                raise ValueError("UNRAID_API_KEY requires .env mode 0600 (0700 on vfat)")
+        return data
+
+
 def host_identity(path: Path | None = None) -> str:
     path = path or Path(os.environ.get("SHAZZZBOT_MACHINE_ID", "/etc/machine-id"))
     value = read_safe(path).decode().strip()
@@ -258,9 +293,7 @@ def verify_pin(value: dict, digest: str) -> None:
 
 
 def select_pinned_helper(home: Path, destination: Path, expected: list[int]) -> str:
-    import hashlib
-
-    from shazzzbot.helper import footprint
+    from shazzzbot.helper import footprint, hooktrust
     from shazzzbot.helper.constants import MAX_UPDATE
 
     if destination.name != "rollback.pyz" or not destination.is_relative_to(footprint.WORK):
@@ -269,21 +302,13 @@ def select_pinned_helper(home: Path, destination: Path, expected: list[int]) -> 
         if os.fstat(stage).st_mode & 0o077:
             raise ValueError("helper rollback staging directory must be private")
         with helper_home(home, expected) as source:
-            policy = formats.load(json.loads(read_at(source, "policy.json", private=True)[0]), "helper policy", 1)
-            required = {"format", "artifact", "config", "sha256"}
-            if set(policy) not in (required, required | {"previous_sha256"}) \
-                    or policy["artifact"] != str(home / "helper.pyz") \
-                    or policy["config"] != str(home / "config.json") \
-                    or any(not isinstance(policy[key], str) or re.fullmatch(r"[0-9a-f]{64}", policy[key]) is None
-                           for key in ("sha256", "previous_sha256") if key in policy):
-                raise ValueError("invalid helper rollback policy")
+            trust = hooktrust.parse_hook(read_safe(footprint.HOOK), str(home), str(footprint.HOOK))
             for name in ("helper.pyz", "helper.pyz.prev"):
                 try:
                     data = read_at(source, name, private=True)[0]
                     if not 1 <= len(data) <= MAX_UPDATE:
                         raise ValueError("helper archive exceeds its size limit")
-                    digest = hashlib.sha256(data).hexdigest()
-                    verify_pin(policy, digest)
+                    digest = hooktrust.trust_archive(data, trust["PINS"])
                 except (OSError, ValueError):
                     continue
                 write_at(stage, destination.name, data, mode=0o700)

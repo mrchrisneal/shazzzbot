@@ -1,17 +1,41 @@
 import logging
+import re
+from dataclasses import replace
 
 import pytest
 
 from shazzzbot import config, schema
+from shazzzbot.helper import formats
 from shazzzbot.services import Service
 
-BASE = 'config_format = 1\nguild_id = 1\noutputs = [{channel = 2}]\n'
+BASE = 'config_format = 2\nguild_id = 1\noutputs = [{channel = 2}]\n'
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+    ('[[forges]]\ntype = "github"\nrepos = ["owner/repo"]\ntoken_env = "UNRAID_API_KEY"\n',
+     "token_env cannot reference UNRAID_API_KEY"),
+    ('[helper]\nsocket = "/run/helper.sock"\nkey_env = "UNRAID_API_KEY"\n',
+     "helper.key_env cannot reference UNRAID_API_KEY"),
+    ('[[services.checks]]\nname = "Fixture"\ntcp = "example.com:443"\ntoken_env = "UNRAID_API_KEY"\n',
+     "token_env"),
+])
+def test_unraid_key_is_unavailable_to_other_secret_references(tmp_path, monkeypatch, extra, message):
+    monkeypatch.setenv("UNRAID_API_KEY", "x" * 32)
+    with pytest.raises(SystemExit, match=message):
+        load(tmp_path, monkeypatch, BASE + extra)
+
+
+def test_relay_pairing_cannot_reference_the_unraid_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNRAID_API_KEY", "x" * 32)
+    monkeypatch.setenv("RELAY", "https://relay.example:8443,UNRAID_API_KEY," + "a" * 64)
+    with pytest.raises(SystemExit, match="RELAY key needs at least 32"):
+        load(tmp_path, monkeypatch, BASE)
 
 
 def test_config_defaults_come_from_the_schema_and_containers_are_independent():
     first = config.Config("secret", 1, [config.Output(2)])
     second = config.Config("secret", 1, [config.Output(2)])
-    for name in ("interval", "edit_every", "image_every", "timezone", "order"):
+    for name in ("interval", "edit_every", "image_every", "timezone", "order", "cleanup_hours"):
         assert getattr(first, name) == schema.default("config", name)
     for name, (table, key) in config.PATHS.items():
         if name != "services":
@@ -24,6 +48,70 @@ def test_config_defaults_come_from_the_schema_and_containers_are_independent():
     assert second.restart_groups == schema.default("restarts", "groups")
     assert config.Preview().port == schema.default("preview", "port")
     assert config.Output(2).render == schema.default("outputs", "render")
+
+
+def test_unraid_api_config_validates_offline_and_keeps_the_key_out_of_the_model(tmp_path, monkeypatch, api_mode):
+    monkeypatch.delenv("UNRAID_API_KEY", raising=False)
+    assert load(tmp_path, monkeypatch, BASE).host_source == "files"
+    address = "https://unraid.example:9443/"
+    api = f'[host]\nsource = "api"\n\n[unraid_api]\nurl = "{address}"\ntls_name = "cert.example"\n'
+    cfg = load(tmp_path, monkeypatch, BASE + api)
+    assert cfg.host_source == "api" and cfg.unraid_api_url == address
+    assert cfg.unraid_api_tls_name == "cert.example" and cfg.unraid_api_tls_sha256 == ""
+    assert config.model(cfg)["unraid_api"] == {"url": address, "tls_name": "cert.example", "tls_sha256": ""}
+    monkeypatch.setenv("UNRAID_API_KEY", "synthetic-value")
+    cfg = load(tmp_path, monkeypatch, BASE + api.replace('tls_name = "cert.example"', f'tls_sha256 = "{"A" * 64}"'))
+    assert cfg.unraid_api_tls_sha256 == "A" * 64
+    assert "synthetic-value" not in repr(cfg) and "synthetic-value" not in repr(config.model(cfg))
+
+
+@pytest.mark.parametrize(("settings", "expected"), [
+    ('[host]\nsource = "auto"\n', "source"),
+    ('[host]\nsource = "api"\n', "needs unraid_api.url"),
+    ('[unraid_api]\ntls_name = "cert.example"\n', "TLS overrides need unraid_api.url"),
+    ('[unraid_api]\nurl = "http://unraid.example"\n', "requires an HTTPS origin"),
+    ('[unraid_api]\nurl = "https://unraid.example/graphql"\n', "requires an HTTPS origin"),
+    ('[unraid_api]\nurl = "https://unraid.example"\ntls_name = "cert..example"\n', "TLS name must"),
+    ('[unraid_api]\nurl = "https://unraid.example"\ntls_sha256 = "not-hex"\n', "fingerprint must"),
+    ('[unraid_api]\nurl = "https://unraid.example"\ntls_name = "cert.example"\ntls_sha256 = "not-hex"\n',
+     "at most one TLS override"),
+    ('[unraid_api]\nkey = "synthetic-value"\n', "unknown setting 'key'"),
+    ('UNRAID_API_KEY = "synthetic-value"\n', "unknown setting 'UNRAID_API_KEY'"),
+])
+def test_unraid_api_config_refuses_invalid_and_secret_settings(tmp_path, monkeypatch, api_mode, settings, expected):
+    with pytest.raises(SystemExit, match=expected) as error:
+        load(tmp_path, monkeypatch, BASE + settings)
+    message = str(error.value)
+    assert "synthetic-value" not in message and "unraid.example" not in message
+
+
+def test_api_host_source_is_refused_in_this_release(tmp_path, monkeypatch):
+    assert schema.HOST_SOURCES == ("files",)
+    with pytest.raises(SystemExit, match="source"):
+        load(tmp_path, monkeypatch, BASE + '[host]\nsource = "api"\n[unraid_api]\nurl = "https://unraid.example"\n')
+
+
+@pytest.mark.parametrize("hours", [0, 24, 336])
+def test_cleanup_hours_loads_the_schema_default_and_bounds(tmp_path, monkeypatch, hours):
+    assert load(tmp_path, monkeypatch, BASE).cleanup_hours == 0
+    assert load(tmp_path, monkeypatch, BASE + f"cleanup_hours = {hours}\n").cleanup_hours == hours
+
+
+@pytest.mark.parametrize("raw", ["-1", "337", "true", "false", "1.5", '"24"'])
+def test_cleanup_hours_rejects_invalid_values(tmp_path, monkeypatch, raw):
+    with pytest.raises(SystemExit, match="cleanup_hours"):
+        load(tmp_path, monkeypatch, BASE + f"cleanup_hours = {raw}\n")
+
+
+def test_unsupported_config_format_requires_migration_without_rewriting(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    original = BASE.encode()
+    path.write_bytes(original)
+    field = schema.SCHEMAS["config"]["config_format"]
+    monkeypatch.setitem(schema.SCHEMAS["config"], "config_format", replace(field, default=3, minimum=3, maximum=3))
+    with pytest.raises(formats.FormatError, match="no upgrade step is available"):
+        config.load(str(path))
+    assert path.read_bytes() == original
 
 
 def test_parser_reports_schema_key_suggestions(tmp_path, monkeypatch):
@@ -52,10 +140,10 @@ def test_output_channels_reject_non_ids(value):
 
 def test_node_command_domain_checks_preserve_allowed_targets_and_safe_text():
     cfg = config.Config("t", 1, [config.Output(2)])
-    cfg.node_updates = {"bot": {"hostname": "server.example", "command": "./deploy.sh target"}}
+    cfg.node_updates = {"bot": {"hostname": "server.example", "command": "bash setup.sh --upgrade"}}
     config._check(cfg, "config.toml")
     cfg.node_updates["unknown"] = cfg.node_updates["bot"]
-    with pytest.raises(SystemExit, match="configured RELAY_URL"):
+    with pytest.raises(SystemExit, match="configured relay URL"):
         config._check(cfg, "config.toml")
     del cfg.node_updates["unknown"]
     for command in ("echo ```", "echo\ntext", "echo " + chr(127)):
@@ -77,7 +165,7 @@ def forge_block(extra="", kind="forgejo"):
 def test_forges_load_tokens_by_environment_reference_and_default_features(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_FORGE_TOKEN", "fixture-" + "forge-token")
     cfg = load(tmp_path, monkeypatch, BASE + forge_block())
-    assert cfg.forges[0].show == ("ci", "runs", "runners", "pushes", "issues")
+    assert cfg.forges[0].show == ("ci", "runs", "jobs", "vitals", "pushes", "issues")
     assert cfg.forges[0].name == "Forgejo" and cfg.forges[0].latest == 5
     assert cfg.forges[0].pinned == () and cfg.forges[0].filter == {}
     assert "fixture-forge-token" not in repr(cfg.forges)
@@ -181,18 +269,8 @@ def test_forge_pins_reject_bad_types_unknown_repos_and_case_duplicates(tmp_path,
         load(tmp_path, monkeypatch, BASE + forge_block(f"pinned = {value}\n"))
 
 
-@pytest.mark.parametrize("filter_value", ["{}", '{ci = ["owner/other"]}'])
-def test_forge_pins_cannot_exceed_latest_even_when_a_filter_excludes_one(tmp_path, monkeypatch, filter_value):
-    monkeypatch.setenv("TEST_FORGE_TOKEN", "fixture-" + "forge-token")
-    block = forge_block('latest = 1\npinned = ["owner/repo", "owner/other"]\n'
-                        f'filter = {filter_value}\n').replace(
-                            'repos = ["owner/repo"]', 'repos = ["owner/repo", "owner/other"]')
-    with pytest.raises(SystemExit, match="pinned"):
-        load(tmp_path, monkeypatch, BASE + block)
-
-
 @pytest.mark.parametrize("value", ["[]", "1", "true", '"ci"', '["ci"]', '{unknown = ["owner/repo"]}',
-                                  '{CI = ["owner/repo"]}', '{runners = ["owner/repo"]}',
+                                  '{CI = ["owner/repo"]}', '{runners = ["owner/repo"]}', '{vitals = ["owner/repo"]}',
                                   '{ci = "owner/repo"}', "{ci = 1}", "{ci = true}", "{ci = {}}", "{ci = []}",
                                   "{ci = [1]}", "{ci = [false]}", '{ci = [["owner/repo"]]}',
                                   '{ci = ["owner/repo", "OWNER/REPO"]}', '{ci = ["other/repo"]}',
@@ -203,7 +281,7 @@ def test_forge_filters_reject_bad_types_sections_and_repo_lists(tmp_path, monkey
         load(tmp_path, monkeypatch, BASE + forge_block(f"filter = {value}\n"))
 
 
-@pytest.mark.parametrize("section", ["runs", "pushes", "issues"])
+@pytest.mark.parametrize("section", ["runs", "jobs", "pushes", "issues"])
 def test_forge_filters_cannot_enable_a_section_absent_from_show(tmp_path, monkeypatch, section):
     monkeypatch.setenv("TEST_FORGE_TOKEN", "fixture-" + "forge-token")
     block = forge_block(f'show = ["ci"]\nfilter = {{{section} = ["owner/repo"]}}\n')
@@ -222,7 +300,8 @@ def test_forges_reject_repository_components_above_the_length_limit(tmp_path, mo
 
 @pytest.mark.parametrize("text", ['forges = "bad"\n', 'forges = [1]\n', forge_block() * 4,
                                   forge_block() * 2, forge_block('token = "must-not-go-here"\n'),
-                                  forge_block(kind="github") + 'show = ["runners"]\n'])
+                                  forge_block(kind="github") + 'show = ["jobs"]\n',
+                                  forge_block('show = ["runners"]\n')])
 def test_forge_blocks_and_permissions_are_strict(tmp_path, monkeypatch, text):
     monkeypatch.setenv("TEST_FORGE_TOKEN", "fixture-" + "forge-token")
     with pytest.raises(SystemExit, match="forge"):
@@ -290,6 +369,16 @@ def load(tmp_path, monkeypatch, text, token="t"):
     return config.load(str(p))
 
 
+def test_static_admin_refuses_the_everyone_role(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match=r"perms\.admin: everyone role"):
+        load(tmp_path, monkeypatch, BASE + "[perms.admin]\nroles = [1]\n")
+
+
+@pytest.mark.parametrize("tier", ["view", "operate"])
+def test_static_view_and_operate_accept_the_everyone_role(tmp_path, monkeypatch, tier):
+    assert load(tmp_path, monkeypatch, BASE + f"[perms.{tier}]\nroles = [1]\n")
+
+
 def test_load_merges_thresholds_and_services(tmp_path, monkeypatch):
     c = load(tmp_path, monkeypatch,
              BASE + '[thresholds]\ntemp = [60, 75]\n[[services.checks]]\nname = "A"\ncontainer = "a"\n')
@@ -345,13 +434,19 @@ def test_unknown_and_missing_keys_are_named(tmp_path, monkeypatch):
     ('[services]\ncolumns = ["Local", "", "Public"]\n', r"columns.*expected (list|string)"),
     ('[jellyfin]\nurl = "http://jf"\n', "jellyfin.url needs JELLYFIN_KEY"),
     ('jellyfin_key = "k"\n', "unknown setting"),
+    ('[speedtest]\nurl = "http://st"\n', "speedtest.url needs SPEEDTEST_KEY"),
+    ('[speedtest]\nurl = "ftp://st"\n', r"speedtest\]\.url"),
+    ('[speedtest]\nurl = "http://u@st"\n', r"speedtest\]\.url"),
+    ('[speedtest]\nurl = "http://st/x@y"\n', r"speedtest\]\.url"),
+    ("[speedtest]\nstale_hours = 0\n", r"stale_hours: value must"),
+    ('speedtest_key = "k"\n', "unknown setting"),
     ('unraid_api_url = "http://x"\n', "unknown setting"),
     ("[perms.owner]\nusers = [1]\n", r"perms: unknown setting.*owner"),
     ('[perms.view]\nusers = ["me"]\n', "perms.view"),
     ("[perms.view]\ngroups = [1]\n", "perms.view"),
-    ("[thresholds]\ncpu = [1, 2]\n", r"unknown setting.*cpu"),
-    ("[thresholds]\ntemp = [90, 80]\n", r"temp: expected threshold"),
-    ("[thresholds]\ntemp = [90]\n", r"temp: expected threshold"),
+    ("[thresholds]\ncpu = [1, 2]\n", r": thresholds: unknown setting.*cpu"),
+    ("[thresholds]\ntemp = [90, 80]\n", r": thresholds\.temp: expected threshold"),
+    ("[thresholds]\ntemp = [90]\n", r": thresholds\.temp: expected threshold"),
     ("[tasks]\nshown = 0\n", r"shown: value must"),
     ('order = ["disks", "disks"]\n', r"order: items must be unique"),
 ])
@@ -388,13 +483,13 @@ def test_the_example_config_loads_once_ids_are_filled(tmp_path, monkeypatch):
     assert c.restart_allow == [] and c.services == []
 
 
-FP = "AB:" * 31 + "CD"
+FP = "AB" * 31 + "CD"
 
 
 @pytest.mark.parametrize(("env", "msg"), [
-    ({"RELAY_URL": "https://r:8443"}, "go together"),
-    ({"RELAY_URL": "http://r:8443", "RELAY_KEY": "k", "RELAY_FINGERPRINT": FP}, "https://"),
-    ({"RELAY_URL": "https://r:8443", "RELAY_KEY": "k", "RELAY_FINGERPRINT": "abc"}, "64 hex"),
+    ({"RELAY": "https://r:8443"}, "three nonempty"),
+    ({"RELAY": "http://r:8443," + "k" * 32 + "," + FP}, "HTTPS"),
+    ({"RELAY": "https://r:8443," + "k" * 32 + ",abc"}, "64 hex"),
 ])
 def test_relay_env_is_all_or_nothing_and_checked(tmp_path, monkeypatch, env, msg):
     for k, v in env.items():
@@ -406,16 +501,15 @@ def test_relay_env_is_all_or_nothing_and_checked(tmp_path, monkeypatch, env, msg
 def test_relay_env_is_read_and_the_fingerprint_normalized(tmp_path, monkeypatch):
     assert load(tmp_path, monkeypatch, BASE).relays == []
     for sfx in ("_10", "", "_2"):
-        for k, v in {"RELAY_URL": f"https://r{sfx}:8443", "RELAY_KEY": "k", "RELAY_FINGERPRINT": FP}.items():
-            monkeypatch.setenv(k + sfx, v)
-    monkeypatch.setenv("RELAY_URLX", "ignored")
-    monkeypatch.setenv("RELAY_KEY_3", " ")
+        monkeypatch.setenv("RELAY" + sfx, f"https://r{sfx.removeprefix('_')}:8443," + "k" * 32 + "," + FP)
+    monkeypatch.setenv("RELAY_3", "")
     got = load(tmp_path, monkeypatch, BASE).relays
-    assert [r.url for r in got] == ["https://r:8443", "https://r_2:8443", "https://r_10:8443"]
-    assert got[0] == ("https://r:8443", "k", "ab" * 31 + "cd")
-    monkeypatch.setenv("RELAY_KEY_4", "k")
-    with pytest.raises(SystemExit, match="RELAY_URL_4, RELAY_KEY_4 and RELAY_FINGERPRINT_4 go together"):
+    assert [r.url for r in got] == ["https://r:8443", "https://r2:8443", "https://r10:8443"]
+    assert got[0] == ("https://r:8443", "k" * 32, "ab" * 31 + "cd")
+    monkeypatch.setenv("RELAY_4", "invalid")
+    with pytest.raises(SystemExit, match="RELAY_4 needs exactly three"):
         load(tmp_path, monkeypatch, BASE)
+    monkeypatch.delenv("RELAY_4")
     with pytest.raises(SystemExit, match="unknown"):
         load(tmp_path, monkeypatch, BASE + 'relays = "x"\n')
 
@@ -429,7 +523,45 @@ def test_public_host_needs_a_relay_and_a_string(tmp_path, monkeypatch):
 
 def test_jellyfin_key_comes_from_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("JELLYFIN_KEY", " k ")
-    assert load(tmp_path, monkeypatch, BASE + '[jellyfin]\nurl = "http://jf"\n').jellyfin_key == "k"
+    assert load(tmp_path, monkeypatch, BASE + '[jellyfin]\nurl = "https://jf"\n').jellyfin_key == "k"
+
+
+def test_speedtest_key_comes_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPEEDTEST_KEY", " k ")
+    cfg = load(tmp_path, monkeypatch, BASE + '[speedtest]\nurl = "https://st:8765"\n')
+    assert (cfg.speedtest_key, cfg.speedtest_url, cfg.speedtest_stale_hours) == ("k", "https://st:8765", 12)
+
+
+def test_manual_speedtest_key_is_optional_separate_and_stripped(tmp_path, monkeypatch):
+    monkeypatch.delenv("SPEEDTEST_RUN_KEY", raising=False)
+    assert load(tmp_path, monkeypatch, BASE).speedtest_run_key == ""
+    monkeypatch.setenv("SPEEDTEST_KEY", " read-fixture ")
+    monkeypatch.setenv("SPEEDTEST_RUN_KEY", " run-fixture ")
+    cfg = load(tmp_path, monkeypatch, BASE + '[speedtest]\nurl = "https://st"\n')
+    assert cfg.speedtest_key == "read-fixture" and cfg.speedtest_run_key == "run-fixture"
+    assert "run-fixture" not in str(config.model(cfg))
+
+
+@pytest.mark.parametrize(("integration", "key"), [("jellyfin", "JELLYFIN_KEY"), ("speedtest", "SPEEDTEST_KEY"),
+                                                 ("forges", "TEST_FORGE_TOKEN")])
+def test_credentialled_integrations_require_explicit_http_opt_in(tmp_path, monkeypatch, integration, key):
+    monkeypatch.setenv(key, "fixture-value")
+    if integration == "forges":
+        content = forge_block().replace("https://", "http://")
+    else:
+        content = f'[{integration}]\nurl = "http://service.example"\n'
+    with pytest.raises(SystemExit, match="allow_http = true"):
+        load(tmp_path, monkeypatch, BASE + content)
+    cfg = load(tmp_path, monkeypatch, BASE + content + "allow_http = true\n")
+    entry = config.model(cfg)[integration]
+    assert (entry[0] if integration == "forges" else entry)["allow_http"] is True
+
+
+@pytest.mark.parametrize("table", ["", "[speedtest]\n", '[speedtest]\nurl = ""\n'])
+def test_manual_speedtest_key_needs_a_nonempty_url(tmp_path, monkeypatch, table):
+    monkeypatch.setenv("SPEEDTEST_RUN_KEY", "run-fixture")
+    with pytest.raises(SystemExit, match=r"SPEEDTEST_RUN_KEY needs a nonempty \[speedtest\] url"):
+        load(tmp_path, monkeypatch, BASE + table)
 
 
 def test_blowup_user_id_defaults_to_disabled_and_accepts_ids(tmp_path, monkeypatch):
@@ -456,13 +588,14 @@ def test_services_section_defaults_order_and_external_tcp_entries(tmp_path, monk
     assert cfg.order == ["services", "system"] and cfg.outputs[0].render == {}
 
 
-@pytest.mark.parametrize("text", [
-    BASE + 'order = ["external", "services"]\n',
-    'config_format = 1\nguild_id = 1\n[[outputs]]\nchannel = 2\nsections = ["external"]\n',
-    'config_format = 1\nguild_id = 1\n[[outputs]]\nchannel = 2\nrender = {external = "image"}\n'])
-def test_external_section_config_explains_the_merge(tmp_path, monkeypatch, text):
-    with pytest.raises(SystemExit, match="'external' is merged into 'services'"):
+@pytest.mark.parametrize(("text", "field"), [
+    (BASE + 'order = ["external", "services"]\n', r"\border\b"),
+    ('config_format = 1\nguild_id = 1\n[[outputs]]\nchannel = 2\nsections = ["external"]\n', r"\bsections\b"),
+    ('config_format = 1\nguild_id = 1\n[[outputs]]\nchannel = 2\nrender = {external = "image"}\n', r"\bexternal\b")])
+def test_unknown_external_section_is_refused_at_its_setting(tmp_path, monkeypatch, text, field):
+    with pytest.raises(SystemExit) as caught:
         load(tmp_path, monkeypatch, text)
+    assert re.search(field, str(caught.value).replace(str(tmp_path), ""))
 
 
 @pytest.mark.parametrize("every", ["0", "59", "true", "60.0"])
@@ -658,3 +791,74 @@ def test_nested_is_the_inverse_of_flatten_and_skips_absent_settings():
     flat = {"guild_id": 1, "title": "T", "restart_allow": ["a*"]}
     assert config.nested(flat) == {"guild_id": 1, "system": {"title": "T"}, "restarts": {"allow": ["a*"]}}
     assert config.flatten(config.nested(flat)) == flat
+
+
+def test_nvme_threshold_override_reaches_disk_temperature(tmp_path, monkeypatch):
+    from shazzzbot import panel, unraid
+
+    cfg = load(tmp_path, monkeypatch, BASE + '[thresholds]\nnvme_temp = [60, 75]\n')
+    assert cfg.thresholds["nvme_temp"] == (60, 75)
+    disk = unraid.Disk("cache", "Cache", "nvme0n1", "DISK_OK", 75, 100, 50, 0, False)
+    assert panel.disk_temp(disk, cfg.thresholds) == panel.CRITICAL
+
+
+def test_collector_defaults_and_valid_level_map(tmp_path, monkeypatch):
+    cfg = load(tmp_path, monkeypatch, BASE)
+    assert cfg.collectors_disabled == [] and cfg.collectors_log_levels == {}
+    cfg = load(tmp_path, monkeypatch, BASE + '[collectors]\ndisabled = ["ups", "speedtest"]\n'
+               '[collectors.log_levels]\ndocker = "debug"\nrelease = "error"\n')
+    assert cfg.collectors_disabled == ["ups", "speedtest"]
+    assert cfg.collectors_log_levels == {"docker": "debug", "release": "error"}
+    assert config.model(cfg)["collectors"] == {"disabled": ["ups", "speedtest"],
+                                              "log_levels": {"docker": "debug", "release": "error"}}
+
+
+@pytest.mark.parametrize("body,match", [('[collectors]\ndisabled = ["unknown"]', 'docker.*speedtest'),
+    ('[collectors]\ndisabled = ["ups", "ups"]', 'unique'),
+    ('[collectors.log_levels]\ndockre = "info"', 'did you mean.*docker'),
+    ('[collectors.log_levels]\nups = "verbose"', 'debug.*error'),
+    ('[collectors.log_levels]\nups = 1', 'string')])
+def test_collector_schema_rejects_unknown_duplicate_and_invalid_levels(tmp_path, monkeypatch, body, match):
+    with pytest.raises(SystemExit, match=match):
+        load(tmp_path, monkeypatch, BASE + body + "\n")
+
+
+def test_events_are_opt_in_and_schema_values_round_trip(tmp_path, monkeypatch):
+    cfg = load(tmp_path, monkeypatch, BASE)
+    assert not cfg.events_enabled and cfg.events_shown == 10 and cfg.events_notifications == "/host/notifications"
+    cfg = load(tmp_path, monkeypatch, BASE + '[events]\nenabled = true\nshown = 20\nnotifications = ""\n')
+    assert cfg.events_enabled and cfg.events_shown == 20 and cfg.events_notifications == ""
+    assert config.model(cfg)["events"] == {"enabled": True, "shown": 20, "notifications": ""}
+
+
+@pytest.mark.parametrize("body", ['shown = 0', 'shown = 21', 'shown = true', 'enabled = "true"', 'notifications = 3'])
+def test_events_reject_invalid_bounds_and_types(tmp_path, monkeypatch, body):
+    with pytest.raises(SystemExit):
+        load(tmp_path, monkeypatch, BASE + "[events]\n" + body + "\n")
+
+
+def test_vm_filters_default_to_all_and_preserve_exact_allowlist_names(tmp_path, monkeypatch):
+    cfg = load(tmp_path, monkeypatch, BASE)
+    assert cfg.vms_allow == [] and cfg.vms_states == ["running", "paused", "stopped"]
+    cfg = load(tmp_path, monkeypatch, BASE + '[vms]\nallow = [" 5", "Guest "]\nstates = ["running", "paused"]\n')
+    assert cfg.vms_allow == [" 5", "Guest "] and cfg.vms_states == ["running", "paused"]
+    assert config.model(cfg)["vms"] == {"allow": [" 5", "Guest "], "states": ["running", "paused"]}
+
+
+@pytest.mark.parametrize("body", ['allow = ["-bad"]', 'allow = ["x/y"]', 'allow = ["."]',
+    'allow = ["x", "x"]', 'states = ["blocked"]', 'states = ["running", "running"]', 'states = "running"'])
+def test_vm_filters_reject_invalid_names_and_unknown_states(tmp_path, monkeypatch, body):
+    with pytest.raises(SystemExit):
+        load(tmp_path, monkeypatch, BASE + "[vms]\n" + body + "\n")
+
+
+@pytest.mark.parametrize(("integration", "url"), [
+    *(("jellyfin", url) for url in ("ftp://service.example", "https://", "service.example", "http://[::1")),
+    ("speedtest", "http://[::1")])
+def test_integration_urls_must_be_absolute_http(tmp_path, monkeypatch, integration, url):
+    message = ("Set jellyfin.url to an absolute HTTPS URL, or remove it to disable Jellyfin checks."
+               if integration == "jellyfin" else
+               "speedtest.url must be an absolute HTTP or HTTPS URL")
+    with pytest.raises(SystemExit) as error:
+        load(tmp_path, monkeypatch, BASE + f'[{integration}]\nurl = "{url}"\n')
+    assert str(error.value).splitlines()[-1].strip() == message

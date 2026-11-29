@@ -5,9 +5,9 @@ from typing import ClassVar
 
 import pytest
 
-from shazzzbot import logsetup, schema
+from shazzzbot import collectors, logsetup, schema
 
-NAMES = ("", "shazzzbot", "discord.http", "discord.gateway")
+NAMES = ("", "shazzzbot", "discord.http", "discord.gateway", *collectors.LOGGERS.values())
 
 
 class FakeTimer:
@@ -31,7 +31,7 @@ def restore_levels():
 
 
 def levels():
-    return {n: logging.getLogger(n).getEffectiveLevel() for n in NAMES}
+    return {n: logging.getLogger(n).getEffectiveLevel() for n in NAMES[:4]}
 
 
 def test_defaults():
@@ -79,3 +79,34 @@ def test_schema_rejects(key, value):
 @pytest.mark.parametrize(("key", "value"), [("log_level", "warning"), ("debug_hours", 0), ("debug_hours", 168)])
 def test_schema_accepts(key, value):
     schema.validate_field("config", key, value, key)
+
+
+def test_levels_match_the_config_choices():
+    assert logsetup.LEVELS == schema.SCHEMAS["config"]["log_level"].choices
+
+
+def test_collector_levels_are_isolated_and_debug_expires_with_parent_info():
+    logsetup.configure("info", 24, FakeTimer, overrides={"docker": "debug", "services": "error"})
+    assert logging.getLogger("shazzzbot.docker").isEnabledFor(logging.DEBUG)
+    assert not logging.getLogger("shazzzbot.ups").isEnabledFor(logging.DEBUG)
+    assert logging.getLogger("shazzzbot.services").getEffectiveLevel() == logging.ERROR
+    [timer] = FakeTimer.made
+    timer.fn(*timer.args)
+    assert logging.getLogger("shazzzbot.docker").getEffectiveLevel() == logging.INFO
+    assert logging.getLogger("shazzzbot.services").getEffectiveLevel() == logging.ERROR
+
+
+def test_global_debug_expiry_clears_child_debug_but_keeps_other_levels():
+    logsetup.configure("debug", 1, FakeTimer, overrides={"ups": "debug", "netdata": "warning"})
+    [timer] = FakeTimer.made
+    timer.fn(*timer.args)
+    assert logging.getLogger("shazzzbot").level == logging.INFO
+    assert logging.getLogger("shazzzbot.ups").level == logging.INFO
+    assert logging.getLogger("shazzzbot.netdata").level == logging.WARNING
+
+
+def test_collector_debug_with_no_limit_and_a_new_configuration_clears_old_overrides():
+    logsetup.configure("error", 0, FakeTimer, overrides={"speedtest": "debug"})
+    assert not FakeTimer.made and logging.getLogger("shazzzbot.speedtest").isEnabledFor(logging.DEBUG)
+    logsetup.configure("info", 24, FakeTimer)
+    assert logging.getLogger("shazzzbot.speedtest").level == logging.NOTSET

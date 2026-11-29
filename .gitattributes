@@ -1,0 +1,3 @@
+docs/demo/frames/** export-ignore
+docs/demo/frames.json export-ignore
+docs/demo/snapshots.json export-ignore

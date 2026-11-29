@@ -2,10 +2,11 @@ import { mountPreview } from "./preview.js";
 import { boot, fail as splashFail, finish, purgeAndReload, stage } from "./boot.js";
 import { mountLog } from "./logpanel.js";
 import { tips } from "./tip.js";
-import { activityText, advance, names, profileLabel } from "./bar.js";
+import { activityText, advance, chooseProfile, frameIndex, names, playbackDeadlines, presentProfile, profileLabel,
+  profileSteps, storedFrame, usePrebuilt } from "./bar.js";
 import { dur, ticker } from "./ticker.js";
 import { breakdown, equation, perMinute, span } from "./schedule.js";
-import { currentMix, setRender } from "./renderedit.js";
+import { currentMix, lintSummary, setRender } from "./renderedit.js";
 
 const $ = (id) => document.getElementById(id);
 const API = "../../api/";
@@ -23,7 +24,7 @@ const BOOT_STALL_MS = 120000;
 const state = { live: false, useLive: false, sets: null, frames: null, names: [], set: "helper", index: 0,
   timing: "bot", ok: false, rendered: false, timer: 0, when: null, sim: 0, simAt: 0, nextEdit: 0, nextImage: 0,
   req: 0, cycle: 0, busyTimer: 0, mode: "default", shown: null, label: "", activity: null, next: null, step: 0,
-  cycling: true, ready: false, profileStart: 0, profileEnd: 0 };
+  cycling: true, ready: false, profileStart: 0, profileEnd: 0, steps: 3, demoToml: "" };
 const images = new Map();
 const held = new Map();
 let preview = null;
@@ -63,6 +64,13 @@ export function compactActivity(activity, next, left) {
   return next ? left <= 0.5 ? "Waiting for update" : "Next in " + dur(left) : "";
 }
 
+// Lint owns its own element, so playback and action feedback in #status never hide or clear it.
+export function showLint(el, submitted, current, diagnostics) {
+  if (submitted !== current) return;
+  el.textContent = lintSummary(diagnostics);
+  el.hidden = !el.textContent;
+}
+
 export function timingPreference(storage, value) {
   try {
     if (value === undefined) return storage.getItem("shazzzbot-timing") !== "off";
@@ -82,6 +90,7 @@ export function createDeliveryHistory() {
           const previous = mode === posted ? history.get(key(item)) : undefined;
           item.timing = { ...item.timing, last_success: previous ?? null, last_failed: false,
             reason: "", sent: mode === posted };
+          if (Number.isFinite(item.at)) item.timing.next = item.at;
           if (Number.isFinite(previous) && Number.isFinite(item.at)) {
             item.timing.planned_gap = Math.max(0, item.at - previous);
           }
@@ -274,6 +283,10 @@ function show(frame, upload, tag) {
           images.set(item.name, URL.createObjectURL(new Blob([item.png], { type: "image/png" })));
           delete item.png;
           held.set(item.name, { embed: item.embed, tag: upload ? undefined : tag && tag(item.at) });
+        } else if (item.file) {
+          if (images.has(item.name)) stale.push(images.get(item.name));
+          images.set(item.name, item.file);
+          held.set(item.name, { embed: item.embed });
         } else if (!upload) {
           const h = held.get(item.name);
           msg[i] = h ? { ...item, embed: h.embed, tag: h.tag } : { ...item, embed: item.held || item.embed };
@@ -312,9 +325,10 @@ async function run(withImages, upload) {
   await prepareEngine();
   if (id !== state.req) return { diagnostics: [] };
   const operation = lifecycle.begin("render", withImages ? dueImages() : []);
+  const toml = editor.text();
   let r;
   try {
-    r = await call({ op: "render", toml: editor.text(), images: withImages });
+    r = await call({ op: "render", toml, images: withImages });
   } catch (error) {
     lifecycle.end(operation, error.name === "SupersededError" ? "superseded" : "failed", error.message);
     throw error;
@@ -324,6 +338,7 @@ async function run(withImages, upload) {
   if (withImages && r.frame) state.stale = false;
   state.ok = !r.diagnostics.some((d) => d.severity === "error");
   $("save").disabled = !state.live || !state.ok;
+  showLint($("lint-status"), toml, editor.text(), r.diagnostics);
   if (r.timing) state.when = r.timing;
   if (r.frame) show(r.frame, upload || !auto(), (at) => "preview -- uploads at " + hm(at));
   schedule();
@@ -354,7 +369,7 @@ function snapshots() {
 }
 
 async function snapshot() {
-  if (!state.useLive) return snapshots()[state.index];
+  if (!state.useLive) return snapshots()[frameIndex(state.index, state.step, state.steps)];
   const res = await fetch(API + "snapshot", { credentials: "same-origin", cache: "no-store",
     signal: AbortSignal.timeout(PER_RENDER_TIMEOUT_MS) });
   if (!res.ok) throw new Error("Live data failed (" + res.status + "); showing the last good render");
@@ -392,6 +407,7 @@ const shownPosted = () => (state.shown && state.shown[state.mode]) || [];
 
 function deadlines() {
   const msgs = posted();
+  if (!state.useLive) { Object.assign(state, playbackDeadlines(msgs)); return; }
   state.nextEdit = soonest(msgs.map((m) => m.edit_at));
   state.nextImage = soonest(msgs.flatMap((m) => m.images.slice(0, 1)));
 }
@@ -544,7 +560,7 @@ function tick() {
   }
 }
 
-async function cycle(forceImages) {
+async function playback(forceImages) {
   clearTimeout(state.timer);
   state.profileStart = state.profileEnd = 0;
   const mine = ++state.cycle;
@@ -560,20 +576,22 @@ async function cycle(forceImages) {
     if (mine !== state.cycle) return;
     gathering = lifecycle.begin("render");
     const snap = { ...await snapshot() };
-    if (!state.useLive) snap.now = t;
     if (mine !== state.cycle) return;
-    await call({ op: "feed", snapshot: JSON.stringify(snap), step: state.useLive ? 0 : state.step,
-      seed: state.set + ":" + state.index });
+    const profile = { live: state.useLive, text: editor.text(), baseline: state.demoToml,
+      step: state.step, steps: state.steps, prebuilt: Boolean(state.frames) };
+    if (usePrebuilt(profile)) { state.sim = snap.now; state.simAt = performance.now(); }
+    else if (!state.useLive) snap.now = t;
     if (mine !== state.cycle) return;
-    state.ready = true;
-    lifecycle.end(gathering, "done");
-    await run(false, false);
+    await presentProfile({ ...profile, current: () => mine === state.cycle,
+      feed: (step) => call({ op: "feed", snapshot: JSON.stringify(snap), step, seed: state.set + ":" + state.index }),
+      prepared: () => { state.ready = true; lifecycle.end(gathering, "done"); },
+      show: () => prebuilt(due || !auto()), render: async () => {
+        await run(false, false);
+        if (mine !== state.cycle) return;
+        if (due || state.stale) await run(true, due);
+      } });
     if (mine !== state.cycle) return;
     const wanted = due ? dueImages() : [];
-    if (due || state.stale) {
-      await run(true, due);
-      if (mine !== state.cycle) return;
-    }
     if (mode === state.mode) {
       if (!state.useLive && auto()) await deliver(posted(), wanted, mine, mode);
       if (mode === state.mode) deadlines();
@@ -625,10 +643,10 @@ function plan() {
     if (!state.useLive) {
       state.sim = Math.max(state.nextEdit, now());
       state.simAt = performance.now();
-      Object.assign(state, advance(state, 1, snapshots().length, state.cycling));
+      Object.assign(state, advance(state, 1, state.names.length, state.cycling));
       note("Profile: " + profileLabel(state.names[state.index] || "Profile", state.step));
     }
-    cycle(false);
+    playback(false);
   }, wait);
 }
 
@@ -712,7 +730,7 @@ function counter() {
 function picker() {
   const live = new Option(state.live ? "Live" : "Live (offline)", "live");
   live.disabled = !state.live;
-  $("frame-pick").replaceChildren(live, ...snapshots().map((_, i) =>
+  $("frame-pick").replaceChildren(live, ...state.names.map((_, i) =>
     new Option(state.names[i] || "Profile " + (i + 1), String(i))));
   $("frame-pick").addEventListener("change", () => {
     const v = $("frame-pick").value;
@@ -720,36 +738,33 @@ function picker() {
       state.useLive = true;
       state.nextImage = 0;
       counter();
-      cycle(true);
+      playback(true);
     } else {
-      state.useLive = false;
-      Object.assign(state, { index: Number(v), step: 0 });
+      Object.assign(state, chooseProfile(Number(v)));
       go(0);
     }
   });
 }
 
-function prebuilt() {
-  if (state.rendered || state.useLive || !state.frames) return;
+function prebuilt(upload = true) {
+  if (state.useLive || !state.frames) return;
   const frames = state.frames[state.set] || [];
-  const f = frames[state.index % frames.length];
-  if (f) {
-    state.shown = f;
-    demoDelivery.apply(f, state.mode);
-    preview.update(f, snapshots()[state.index] && snapshots()[state.index].now);
-    nextChange();
-  }
+  const packet = storedFrame(frames, snapshots(), state.index, state.step, state.steps, upload, images);
+  state.when = packet.timing;
+  state.ok = true;
+  $("save").disabled = !state.live;
+  state.stale = false;
+  show(packet.frame, upload);
 }
 
 function go(delta) {
-  const n = snapshots().length;
+  const n = state.names.length;
   if (!n) return;
   if (!state.useLive) Object.assign(state, advance(state, delta, n, state.cycling));
   state.useLive = false;
   note("Profile: " + profileLabel(state.names[state.index] || "Profile", state.step));
-  if (!state.step) prebuilt();
   counter();
-  cycle(true);
+  playback(true);
 }
 
 async function save() {
@@ -838,7 +853,7 @@ async function main() {
   });
   $("helper").addEventListener("click", () => {
     state.set = state.set === "helper" ? "nohelper" : "helper";
-    state.index = Math.min(state.index, snapshots().length - 1);
+    state.index = Math.min(state.index, state.names.length - 1);
     go(0);
   });
   $("save").addEventListener("click", save);
@@ -883,11 +898,14 @@ async function main() {
   }
   if (!state.live) $("save").dataset.tip = "This demo has no config.toml to write to. Copy the text into your own config.toml, or open this editor from your Shazzzbot to save there";
   const loaded = await boot();
+  state.steps = profileSteps(loaded.data.frames, loaded.data.snapshots);
+  state.demoToml = loaded.data.toml;
   state.sets = loaded.data.snapshots.sets;
   state.names = loaded.data.snapshots.names || [];
   state.sim = snapshots()[0].now;
   state.simAt = performance.now();
-  state.frames = Object.fromEntries(Object.entries(loaded.data.frames.sets).map(([k, v]) => [k, v.frames]));
+  state.frames = loaded.data.frames
+    && Object.fromEntries(Object.entries(loaded.data.frames.sets).map(([k, v]) => [k, v.frames]));
   state.useLive = state.live;
   if (state.live) {
     document.body.classList.add("live");
@@ -913,7 +931,7 @@ async function main() {
     persisted: state.live, onChange: edited });
   edited(toml);
   await call({ op: "boot", base: loaded.base, files: loaded.files });
-  cycle(true);
+  playback(true);
 }
 
 // Example configs replace the whole editor text after a confirmation; Undo puts the old text back.

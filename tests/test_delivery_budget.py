@@ -5,11 +5,12 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
-from shazzzbot import board_delivery, delivery, panel, view
+from shazzzbot import board_delivery, delivery, discordlog, panel, view
+from tests.botkit import PANEL, channel, edited, make_bot, wire
 from tests.test_board_delivery import setup
-from tests.test_bot import PANEL, channel, edited, make_bot, wire
 from tests.test_discordlog_budget import observe
 
 
@@ -35,7 +36,7 @@ def test_all_render_footers_and_actual_edits_use_the_budget(tmp_path, monkeypatc
         assert first.footer.text == view.footer(clock[0] + 90, bot.tz)
         assert first.timestamp == datetime.fromtimestamp(clock[0], UTC)
         if mode == "image":
-            assert png_notes[-1] == first.footer.text.replace("\n", " | ")
+            assert "".join(text for text, _ in png_notes[-1]) == first.footer.text.replace("\n", " | ")
         clock[0] += 30
         bot._sections[0] = bot._sections[0]._replace(note="new value")
         await bot.refresh()
@@ -86,7 +87,7 @@ def test_budget_state_uses_existing_atomic_path_and_survives_restart(tmp_path, m
     bot.rate_budget.take(route, clock[0])
     bot._save_state()
     state = tmp_path / "data/state.json"
-    assert json.loads(state.read_text())["rate_budget"]["format"] == 1
+    assert json.loads(state.read_text())["rate_budget"]["format"] == 2
     again = make_bot(tmp_path)
     assert again.rate_budget.dump() == bot.rate_budget.dump()
     value = json.loads(state.read_text())
@@ -120,7 +121,7 @@ def test_tiny_allowance_queues_after_reset_and_invalid_predictions_remain_readab
     bot.rate_budget.global_until = math.inf
     assert bot.schedule(clock[0])[PANEL] == [math.inf, math.inf]
     assert "Waiting for rate budget" in view.footer(math.inf, bot.tz)
-    from shazzzbot.bot import images_note
+    from shazzzbot.commands import images_note
     assert images_note(bot) == " Images wait for the rate budget."
     assert "Waiting for rate budget" in view.footer(delivery.edit_boundary(bot, bot.main, clock[0]), bot.tz)
     assert all(len(line) <= panel.WIDTH + 3 for line in view.footer(math.inf, bot.tz).splitlines())
@@ -182,3 +183,45 @@ def test_shutdown_forces_one_state_write_and_disk_failure_does_not_stop_cleanup(
     save.assert_called_once_with()
     assert ("could not persist the Discord rate budget on shutdown" in caplog.text) == fails
     discord.Bot.close.assert_awaited_once_with()
+
+
+def test_correlated_upload_backoff_and_recovery_record_effective_spacing(tmp_path):
+    bot = make_bot(tmp_path)
+    bot.main.message_id = 42
+    route = discordlog.route_key("PATCH", f"/channels/{PANEL}/messages/42")
+    reply = SimpleNamespace(status=429, headers={"Retry-After": "1", "X-RateLimit-Scope": "shared"})
+    result = SimpleNamespace(id=42)
+
+    async def original(_route, **kwargs):
+        bot.rate_budget.observe(reply, "PATCH", f"/channels/{PANEL}/messages/42", True)
+        delivery.limited(bot, bot.main, 37, True, True, body=True)
+        return result
+
+    http = SimpleNamespace(request=original)
+    bot.rate_budget = discordlog.install(http)
+    state = bot.rate_budget._state(route, True, "shared")
+    state.target, state.probe_at = 1 / 600, delivery.time.time()
+    api_route = discord.http.Route("PATCH", "/channels/{channel_id}/messages/{message_id}",
+                                               channel_id=PANEL, message_id=42)
+
+    async def send(**kwargs):
+        return await http.request(api_route, **kwargs)
+
+    asyncio.run(bot._send(bot.main, send, [], [object()], (), True))
+    event, = bot.rate_budget.events.items
+    assert event.activity.kind == "panel-edit" and event.result == "success"
+    assert event.body == 37 and event.media and event.image_before == 600 and event.image_after == 600
+    assert bot._image_spacing == 600
+
+
+def test_timeouts_and_local_holds_do_not_invent_events(tmp_path, monkeypatch):
+    bot = make_bot(tmp_path)
+    delivery.limited(bot, bot.main, 1, False, True)
+    assert not bot.rate_budget.events.items
+
+    async def send(**kwargs):
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(bot._send(bot.main, send, [], [object()], (), True))
+    assert not bot.rate_budget.events.items

@@ -35,6 +35,7 @@ class Message:
     image_slot: int | None = None
     image_keys: tuple[str, ...] | None = None
     image_wanted: bool = False
+    gate: str | None = None
     image_uncertain: bool = False
     swept: bool = False
     images: dict[str, discord.Embed] = field(default_factory=dict)

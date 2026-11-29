@@ -18,14 +18,14 @@ from tests.test_helper_support import signed, source_paths, tree, writer
 def test_tasks_is_an_explicit_enabled_capability_and_host_paths_cover_all_sources(setup):
     _, _, _, path = setup
     path.write_text(json.dumps({"format": 1, "enabled": ["tasks"]}))
-    assert config.load_config(path, unraid.Unraid())[0]["enabled"] == ["tasks"]
+    assert config.load_config(path, unraid.Unraid(), checking=True)[0]["enabled"] == ["tasks"]
     assert set(unraid.TASK_PATHS) == set(tasks.SOURCES)
     assert unraid.TASK_PATHS["cron.d"] == Path("/etc/cron.d")
     assert unraid.TASK_PATHS["crontabs"] == Path("/var/spool/cron/crontabs")
     assert unraid.TASK_PATHS["user.scripts.state"] == Path("/tmp/user.scripts")
     assert unraid.TASK_PATHS["parity"] == Path("/boot/config")
     with pytest.raises(ValueError, match="unknown read-only"):
-        asyncio.run(unraid.Unraid().read("other", 1, 4096))
+        asyncio.run(unraid.Unraid().read("other", 1, 4096, AsyncMock()))
 
 
 def test_authenticated_tasks_reads_all_sources_without_exporting_commands_or_log_contents(helper, monkeypatch,
@@ -113,13 +113,13 @@ def test_tasks_shares_the_busy_and_shutdown_bookkeeping(helper):
     helper.cfg["enabled"] = ["tasks"]
     async def go():
         started, release = asyncio.Event(), asyncio.Event()
-        async def collect(*_):
+        async def collect(*_, **__):
             started.set()
             await release.wait()
             return {"jobs": []}
         helper.platform.read = collect
         first = asyncio.create_task(helper.dispatch("tasks", {}, AsyncMock()))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         assert first in helper.actions and helper.busy == {"tasks:host"}
         emit = AsyncMock()
         await helper.dispatch("tasks", {}, emit)
